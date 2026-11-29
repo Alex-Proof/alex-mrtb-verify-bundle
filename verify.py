@@ -1016,10 +1016,17 @@ KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM = (
 )
 
 
+# 29.11.2026 (A-043-Nachtrag 2, externer Kritiker -- echter Fund): byte-exakter Vergleich liess
+# sich durch einen simplen Trailing-Newline-Unterschied in der --trusted-key-Datei umgehen (gleicher
+# Schluessel, ein Byte mehr/weniger) -- refuses_example_evidence_key_as_trust_anchor() griff dann
+# nicht, der Aufruf fiel durch auf den normalen exit-8-Klassifikationspfad statt auf exit 9. .strip()
+# auf beiden Seiten, weil der PEM-Inhalt selbst nie fuehrendes/folgendes Whitespace enthaelt -- nur
+# Dateiartefakte wie ein Editor-Trailing-Newline werden dadurch ignoriert, kein Teil des eigentlichen
+# Schluessels.
 def refuses_example_evidence_key_as_trust_anchor(trusted_key: str | None) -> bool:
     if trusted_key is None:
         return False
-    return trusted_key == KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM
+    return trusted_key.strip() == KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM.strip()
 
 
 def verify(bundle: dict[str, Any], trusted_key: str | None = None, approval_key: str | None = None,
@@ -1842,7 +1849,12 @@ def main() -> int:
             checks["webauthn_assertion"] = "ok" if webauthn_ok else (webauthn_reason or "failed")
         else:
             checks["webauthn_assertion"] = "not_applicable_no_webauthn_assertion"
-        print(json.dumps({"checks": checks}, indent=2))
+        # 29.11.2026 (A-043-Nachtrag 2, externer Kritiker -- echter Fund, Parity zu verify.ts):
+        # stdout-JSON hatte kein eigenes Feld fuer die Klassifikation -- wer nur stdout parst (nicht
+        # stderr/Exit-Code), sah example_evidence_only und echtes verified identisch. "reason" ist
+        # hier "verified"/"verified:example_evidence_only", daher der Split.
+        classification = reason.split(":", 1)[1] if ":" in reason else None
+        print(json.dumps({"classification": classification, "checks": checks}, indent=2))
         if args.policy:
             with open(args.policy, encoding="utf-8") as handle:
                 policy = json.load(handle)
