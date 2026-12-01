@@ -97,11 +97,26 @@ def key_id(pem: str) -> str:
 # 27.11.2026 (Robustheits-Fund, Parity zu normalize_pem() in alex-core's _verifier.py): PEM
 # comparisons below were byte-sensitive -- a PEM file saved with CRLF instead of LF no longer
 # matched the public_key embedded in the bundle (always "\n", since it comes from a JSON string).
-# Normalizes ONLY CRLF->LF before every PEM comparison/hash. Deliberately no strip(): key_id() is
-# a sha256 over the full PEM including its trailing newline -- stripping would change the hash
-# and break it against existing signer_key_id values.
+#
+# 30.11.2026 (Staford-Titus, Nachtrag zu PR #51): CRLF->LF allein reichte nicht -- ein sonst
+# identischer Schluessel, nur mit anderer Zeilenumbruch-Breite neu exportiert (z.B. 48 statt 64
+# Spalten), matchte weiterhin nicht, weder im String-Vergleich noch im key_id()-Hash. Normalisiert
+# jetzt auf eine kanonische einzeilige Form (Header\nBASE64\nFooter\n) -- entfernt jeden Leerraum
+# aus dem Base64-Koerper, bevor verglichen/gehasht wird. Fuer jeden in dieser Codebase tatsaechlich
+# verwendeten Ed25519-Schluessel (44-Byte-DER, ~60 Base64-Zeichen) ist das ein No-Op gegenueber der
+# bisherigen gespeicherten Form -- die passt schon immer in eine Zeile, unabhaengig von der
+# Spaltenbreite. Kein Risiko fuer bestehende signer_key_id-Werte: deren Hash-Basis aendert sich fuer
+# jeden heute gespeicherten/eingebetteten Schluessel nicht.
+_PEM_BLOCK = re.compile(r"-----BEGIN ([A-Z0-9 ]+)-----(.*?)-----END \1-----", re.S)
+
+
 def normalize_pem(pem: str) -> str:
-    return pem.replace("\r\n", "\n")
+    match = _PEM_BLOCK.match(pem.strip())
+    if not match:
+        return pem.replace("\r\n", "\n")
+    label, body = match.group(1), match.group(2)
+    compact_body = re.sub(r"\s+", "", body)
+    return f"-----BEGIN {label}-----\n{compact_body}\n-----END {label}-----\n"
 
 
 # 06.11.2026 (externe Kritik): verify.ts prueft bundle.approval_attestation_required nur per JS-

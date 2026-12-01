@@ -2384,12 +2384,23 @@ function evidenceSignerKeyId(publicKey: string): string {
 
 // 27.11.2026 (Robustheits-Fund, Parity zu normalizePem() in alex-core's verify.ts): PEM comparisons
 // below were byte-sensitive -- a PEM file saved with CRLF instead of LF no longer matched the
-// public_key embedded in the bundle (always "\n", since it comes from a JSON string). Normalizes
-// ONLY CRLF->LF before every PEM comparison/hash. Deliberately NO trim(): signer_key_id is a
-// sha256 over the full PEM including its trailing newline -- trimming would change the hash and
-// break evidenceSignerKeyId() against existing signer_key_id values.
+// public_key embedded in the bundle (always "\n", since it comes from a JSON string).
+//
+// 30.11.2026 (Staford-Titus, Nachtrag zu PR #51): CRLF->LF allein reichte nicht -- ein sonst
+// identischer Schluessel, nur mit anderer Zeilenumbruch-Breite neu exportiert (z.B. 48 statt 64
+// Spalten), matchte weiterhin nicht, weder im String-Vergleich noch im evidenceSignerKeyId()-Hash.
+// Normalisiert jetzt auf eine kanonische einzeilige Form (Header\nBASE64\nFooter\n) -- entfernt
+// jeden Leerraum aus dem Base64-Koerper vor Vergleich/Hash. Fuer jeden in dieser Codebase
+// tatsaechlich verwendeten Ed25519-Schluessel (44-Byte-DER, ~60 Base64-Zeichen) ist das ein No-Op
+// gegenueber der bisherigen gespeicherten Form -- die passt schon immer in eine Zeile, unabhaengig
+// von der Spaltenbreite. Kein Risiko fuer bestehende signer_key_id-Werte: deren Hash-Basis aendert
+// sich fuer jeden heute gespeicherten/eingebetteten Schluessel nicht.
 function normalizePem(pem: string): string {
-  return pem.replace(/\r\n/g, "\n");
+  const match = /^-----BEGIN ([A-Z0-9 ]+)-----([\s\S]*?)-----END \1-----/.exec(pem.trim());
+  if (!match) return pem.replace(/\r\n/g, "\n");
+  const [, label, body] = match;
+  const compactBody = body.replace(/\s+/g, "");
+  return `-----BEGIN ${label}-----\n${compactBody}\n-----END ${label}-----\n`;
 }
 
 function riskRank(riskClass: string | null | undefined): number {

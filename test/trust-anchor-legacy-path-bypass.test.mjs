@@ -135,6 +135,33 @@ test("CRLF and LF variants of the same trustedPublicKey yield the same result (D
   assert.deepEqual(crlfResult, lfResult);
 });
 
+// 30.11.2026 (Staford-Titus, Nachtrag zu PR #51): der CRLF-Fix oben normalisierte nur \r\n -> \n,
+// nicht die Zeilenumbruch-BREITE des Base64-Koerpers selbst -- ein sonst identischer
+// trustedPublicKey, nur bei einer anderen Spaltenbreite neu umbrochen (hier 20 statt der ueblichen
+// einzeiligen Form), matchte weiterhin nicht gegen den eingebetteten public_key, weder im
+// String-Vergleich noch im signer_key_id-Hash (evidenceSignerKeyId()). Parity zu alex-core's
+// legacy-schema-trust-anchor-bypass.test.ts.
+function rewrapPemBody(pem, columns) {
+  const match = /^-----BEGIN ([A-Z0-9 ]+)-----\n([\s\S]*?)\n-----END \1-----\n?$/.exec(pem);
+  if (!match) throw new Error("unexpected PEM shape in test fixture");
+  const [, label, body] = match;
+  const compact = body.replace(/\s+/g, "");
+  const rewrapped = compact.match(new RegExp(`.{1,${columns}}`, "g")).join("\n");
+  return `-----BEGIN ${label}-----\n${rewrapped}\n-----END ${label}-----\n`;
+}
+
+test("trustedPublicKey rewrapped at 20 columns instead of single-line yields the same result (DevTask-V2 path, incl. signer_key_id hash)", () => {
+  const signer = freshEd25519();
+  const bundle = selfSignedV2Bundle(signer.privateKey, signer.publicKey);
+  const rewrappedKey = rewrapPemBody(signer.publicKey, 20);
+  assert.notEqual(rewrappedKey, signer.publicKey);
+
+  const originalResult = verifyBundleObject(bundle, signer.publicKey);
+  const rewrappedResult = verifyBundleObject(bundle, rewrappedKey);
+  assert.notEqual(originalResult.reason, "untrusted_signer");
+  assert.deepEqual(rewrappedResult, originalResult);
+});
+
 // 27.11.2026 (Prompt 2, third variant of the same bug class): the approval_attestation.public_key
 // comparison against trustedApprovalPublicKey (approval_attestation_required branch) was not part
 // of the above CRLF fix yet. A CRLF-stored --approval-key file did not match the
