@@ -828,7 +828,8 @@ export function verifyVerifierBindingManifestV1(
   if (bundle.approval_attestation) {
     if (!trustedApprovalPublicKey) return { ok: false, reason: "missing_approval_trust_anchor" };
     const { signature: approvalSignature, public_key: approvalPublicKey, signer_key_id, ...approvalPayload } = bundle.approval_attestation;
-    if (approvalPublicKey !== trustedApprovalPublicKey || signer_key_id !== evidenceSignerKeyId(trustedApprovalPublicKey)) {
+    const normalizedTrustedApprovalPublicKey = normalizePem(trustedApprovalPublicKey);
+    if (normalizePem(approvalPublicKey) !== normalizedTrustedApprovalPublicKey || signer_key_id !== evidenceSignerKeyId(normalizedTrustedApprovalPublicKey)) {
       return { ok: false, reason: "untrusted_approval_signer" };
     }
     if (!verify(null, Buffer.from(JSON.stringify(approvalPayload)), approvalPublicKey, Buffer.from(approvalSignature, "base64"))) {
@@ -2381,6 +2382,27 @@ function evidenceSignerKeyId(publicKey: string): string {
   return `ed25519:${createHash("sha256").update(publicKey).digest("hex")}`;
 }
 
+// 27.11.2026 (Robustheits-Fund, Parity zu normalizePem() in alex-core's verify.ts): PEM comparisons
+// below were byte-sensitive -- a PEM file saved with CRLF instead of LF no longer matched the
+// public_key embedded in the bundle (always "\n", since it comes from a JSON string).
+//
+// 30.11.2026 (Staford-Titus, Nachtrag zu PR #51): CRLF->LF allein reichte nicht -- ein sonst
+// identischer Schluessel, nur mit anderer Zeilenumbruch-Breite neu exportiert (z.B. 48 statt 64
+// Spalten), matchte weiterhin nicht, weder im String-Vergleich noch im evidenceSignerKeyId()-Hash.
+// Normalisiert jetzt auf eine kanonische einzeilige Form (Header\nBASE64\nFooter\n) -- entfernt
+// jeden Leerraum aus dem Base64-Koerper vor Vergleich/Hash. Fuer jeden in dieser Codebase
+// tatsaechlich verwendeten Ed25519-Schluessel (44-Byte-DER, ~60 Base64-Zeichen) ist das ein No-Op
+// gegenueber der bisherigen gespeicherten Form -- die passt schon immer in eine Zeile, unabhaengig
+// von der Spaltenbreite. Kein Risiko fuer bestehende signer_key_id-Werte: deren Hash-Basis aendert
+// sich fuer jeden heute gespeicherten/eingebetteten Schluessel nicht.
+function normalizePem(pem: string): string {
+  const match = /^-----BEGIN ([A-Z0-9 ]+)-----([\s\S]*?)-----END \1-----/.exec(pem.trim());
+  if (!match) return pem.replace(/\r\n/g, "\n");
+  const [, label, body] = match;
+  const compactBody = body.replace(/\s+/g, "");
+  return `-----BEGIN ${label}-----\n${compactBody}\n-----END ${label}-----\n`;
+}
+
 function riskRank(riskClass: string | null | undefined): number {
   const match = /^R([0-4])$/.exec(riskClass ?? "");
   return match ? Number(match[1]) : 4;
@@ -2528,9 +2550,14 @@ const KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM =
 /** Der example_evidence-Key darf NIE als Haupt-Trust-Anchor (trustedPublicKey) gepinnt werden --
  *  wer das tut, hat sich offensichtlich geirrt (der Key signiert per Definition niemals echte
  *  Evidence). Laeuft VOR jeder Bundle-Pruefung, unabhaengig vom Bundle-Inhalt. */
+// 29.11.2026 (A-043-Nachtrag 2, externer Kritiker -- echter Fund, Parity zu verify.py): byte-exakter
+// Vergleich liess sich durch einen simplen Trailing-Newline-Unterschied in der trustedPublicKey-Datei
+// umgehen (gleicher Schluessel, ein Byte mehr/weniger) -- dieser Check griff dann nicht, der Aufruf
+// fiel durch auf exit 8 statt exit 9. .trim() auf beiden Seiten, weil der PEM-Inhalt selbst nie
+// fuehrendes/folgendes Whitespace enthaelt -- nur Dateiartefakte werden dadurch ignoriert.
 function refuseIfExampleEvidenceKeyPinnedAsTrustAnchor(trustedPublicKey: string | undefined): boolean {
   if (trustedPublicKey === undefined) return false;
-  if (trustedPublicKey !== KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM) return false;
+  if (trustedPublicKey.trim() !== KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM.trim()) return false;
   console.error("refusing: the pinned trust anchor is the published example_evidence key (purpose=example_evidence in the trust anchor registry) -- it never signs real evidence and cannot serve as a trust anchor.");
   process.exitCode = 9;
   return true;
@@ -2553,6 +2580,16 @@ export function verifyBundleObject(bundleIn: EvidenceBundle, trustedPublicKey?: 
   // werden (siehe verifyRfc3161Binding()/crossCheckObserverReceipt()/verifyEpistemicGateBinding()
   // fuer die getrennten Zusatzpruefungen).
   const { signature, public_key, rfc3161_timestamp, approval_attestation, observer_receipt, epistemic_gate, ...payload } = bundle;
+  // 27.11.2026 (Robustheits-Fund, siehe normalizePem() oben): alle PEM-Vergleiche unten laufen
+  // gegen die normalisierte Form, der eingebettete public_key bleibt fuer die Signaturpruefung
+  // (verify() unten) unveraendert -- der ist immer bundle-intern aus JSON, also immer "\n".
+  const normalizedPublicKey = normalizePem(public_key);
+  const normalizedTrustedPublicKey = trustedPublicKey !== undefined ? normalizePem(trustedPublicKey) : undefined;
+  // 28.11.2026: der hartcodierte Konstanten-Key gilt IMMER zusaetzlich zu einem per Parameter
+  // uebergebenen (Live-Cross-Check-)Wert -- kein Flag/Netzwerk mehr noetig, siehe
+  // KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM-Kommentar oben.
+  const normalizedKnownExampleEvidencePublicKey = normalizePem(KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM);
+  const normalizedExampleEvidencePublicKey = exampleEvidencePublicKey !== undefined ? normalizePem(exampleEvidencePublicKey) : undefined;
 
   // 27.11.2026 (A-043, externer Pruefer -- echter Fund, Parity zu alex-core): classification muss
   // VOR jeder schema-spezifischen Pinning-Pruefung feststehen, nicht nur im Legacy-Zweig unten --
@@ -2560,12 +2597,9 @@ export function verifyBundleObject(bundleIn: EvidenceBundle, trustedPublicKey?: 
   // example_evidence-Key signiertes V2-Bundle lief bei Mismatch mit trustedPublicKey hart auf
   // untrusted_signer. Deckt zusaetzlich ab, dass der Aufrufer den example_evidence-Anchor
   // irrtuemlich selbst als trustedPublicKey uebergibt (matcht hier unconditional).
-  // 28.11.2026: der hartcodierte Konstanten-Key gilt IMMER zusaetzlich zum optionalen
-  // --example-evidence-key-Flag -- kein Flag mehr noetig, siehe
-  // KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM-Kommentar oben.
   const classification: "example_evidence_only" | undefined =
-    public_key === KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM
-    || (exampleEvidencePublicKey !== undefined && public_key === exampleEvidencePublicKey)
+    normalizedPublicKey === normalizedKnownExampleEvidencePublicKey
+    || (normalizedExampleEvidencePublicKey !== undefined && normalizedPublicKey === normalizedExampleEvidencePublicKey)
       ? "example_evidence_only" : undefined;
 
   // Fail-closed: siehe Kommentar bei DEVTASK_V2_SCHEMA_VERSIONS oben.
@@ -2586,14 +2620,14 @@ export function verifyBundleObject(bundleIn: EvidenceBundle, trustedPublicKey?: 
   }
   if (isDevTaskV2Schema(bundle.schema_version)) {
     if (!trustedPublicKey) return { ok: false, reason: "missing_trust_anchor" };
-    if (public_key !== trustedPublicKey || bundle.signer_key_id !== evidenceSignerKeyId(trustedPublicKey)) {
+    if (normalizedPublicKey !== normalizedTrustedPublicKey || bundle.signer_key_id !== evidenceSignerKeyId(normalizedTrustedPublicKey!)) {
       // 27.11.2026 (A-043, siehe Kommentar bei der classification-Herleitung oben): vorher hart
       // untrusted_signer, OHNE Ruecksicht auf eine bereits erkannte example_evidence_only-
       // Klassifikation -- der DevTask-V2-Pfad hatte dadurch GAR KEINEN Klassifikations-Ausweg.
       if (!classification) return { ok: false, reason: "untrusted_signer" };
     }
     if (!bundle.controller_evidence) return { ok: false, reason: "missing_controller_evidence" };
-  } else if (trustedPublicKey !== undefined && public_key !== trustedPublicKey && !classification) {
+  } else if (trustedPublicKey !== undefined && normalizedPublicKey !== normalizedTrustedPublicKey && !classification) {
     // 06.11.2026 (real finding via the public Evidence-Forgery Challenge, verdict:"valid" for a
     // self-signed bundle WITHOUT schema_version): the branch above only checks trustedPublicKey
     // when schema_version is in DEVTASK_V2_SCHEMA_VERSIONS. If schema_version is missing or an
@@ -2631,13 +2665,15 @@ export function verifyBundleObject(bundleIn: EvidenceBundle, trustedPublicKey?: 
     if (!approval_attestation) return { ok: false, reason: "missing_approval_attestation" };
     if (!trustedApprovalPublicKey) return { ok: false, reason: "missing_approval_trust_anchor" };
     const { signature: approvalSignature, public_key: approvalPublicKey, signer_key_id, ...approvalPayload } = approval_attestation;
+    const normalizedTrustedApprovalPublicKey = normalizePem(trustedApprovalPublicKey);
+    const normalizedApprovalPublicKey = normalizePem(approvalPublicKey);
     // 06.09.2026 (identischer Fix wie evidenceBundle.server.ts, live gefunden beim Bau der
     // Proof-Policy-Gate-Tests, Punkt 3): observer_receipt wird in der Produktions-Pipeline IMMER
     // erst NACH attachApprovalAttestation() angehaengt -- bundle_sha256 wurde ohne dieses Feld
     // berechnet. Ohne den Ausschluss haette jedes COMPLETED, freigegebene UND vom Observer
     // bezeugte Bundle hier faelschlich "approval_bundle_hash_mismatch" geliefert.
     const { approval_attestation: _ignored, observer_receipt: _observerReceiptIgnored, epistemic_gate: _epistemicGateIgnored, ...bundleWithoutApproval } = bundle;
-    if (approvalPublicKey !== trustedApprovalPublicKey || signer_key_id !== evidenceSignerKeyId(trustedApprovalPublicKey)) return { ok: false, reason: "untrusted_approval_signer" };
+    if (normalizedApprovalPublicKey !== normalizedTrustedApprovalPublicKey || signer_key_id !== evidenceSignerKeyId(normalizedTrustedApprovalPublicKey)) return { ok: false, reason: "untrusted_approval_signer" };
     if (approvalPayload.bundle_sha256 !== sha256(JSON.stringify(bundleWithoutApproval))) return { ok: false, reason: "approval_bundle_hash_mismatch" };
     if (!verify(null, Buffer.from(JSON.stringify(approvalPayload)), approvalPublicKey, Buffer.from(approvalSignature, "base64"))) return { ok: false, reason: "invalid_approval_signature" };
   }
@@ -3203,7 +3239,8 @@ async function checkPreCutoffGrandfatheredAllowlist(contentHash: string): Promis
   const trustedApprovalPublicKey = approvalConsensus.agreed_public_key_pem;
   if (!trustedApprovalPublicKey) return { ok: false, reason: "grandfathered_allowlist_missing_approval_trust_anchor" };
   const { signature: approvalSignature, public_key: approvalPublicKey, signer_key_id, ...approvalPayload } = attestation;
-  if (approvalPublicKey !== trustedApprovalPublicKey || signer_key_id !== evidenceSignerKeyId(trustedApprovalPublicKey)) {
+  const normalizedTrustedApprovalPublicKey = normalizePem(trustedApprovalPublicKey);
+  if (normalizePem(approvalPublicKey) !== normalizedTrustedApprovalPublicKey || signer_key_id !== evidenceSignerKeyId(normalizedTrustedApprovalPublicKey)) {
     return { ok: false, reason: "grandfathered_allowlist_untrusted_approval_signer" };
   }
   if (approvalPayload.allowlist_sha256 !== sha256(JSON.stringify(allowlistWithoutApproval))) {
@@ -3993,7 +4030,10 @@ async function main() {
   }
 
   console.log("");
-  console.log(JSON.stringify({ signed_claim_ladder: bundle.claim_ladder, verified_claim_ladder: verifiedClaimLadder, verified_negative_claim_strengths: effectiveNegativeClaimStrengths(bundle, checks), checks, proof_policy: proofPolicyResult }, null, 2));
+  // 29.11.2026 (A-043-Nachtrag 2, externer Kritiker -- echter Fund, Parity zu verify.py): eigenes
+  // "classification"-Feld, damit ein Aufrufer, der nur stdout-JSON parst (nicht stderr/Exit-Code),
+  // example_evidence_only von echtem verified unterscheiden kann.
+  console.log(JSON.stringify({ classification: result.classification ?? null, signed_claim_ladder: bundle.claim_ladder, verified_claim_ladder: verifiedClaimLadder, verified_negative_claim_strengths: effectiveNegativeClaimStrengths(bundle, checks), checks, proof_policy: proofPolicyResult }, null, 2));
 
   if (proofPolicyResult && !proofPolicyResult.allowed) {
     process.exitCode = 6;
