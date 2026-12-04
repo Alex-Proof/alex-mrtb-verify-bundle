@@ -2550,14 +2550,16 @@ const KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM =
 /** Der example_evidence-Key darf NIE als Haupt-Trust-Anchor (trustedPublicKey) gepinnt werden --
  *  wer das tut, hat sich offensichtlich geirrt (der Key signiert per Definition niemals echte
  *  Evidence). Laeuft VOR jeder Bundle-Pruefung, unabhaengig vom Bundle-Inhalt. */
-// 29.11.2026 (A-043-Nachtrag 2, externer Kritiker -- echter Fund, Parity zu verify.py): byte-exakter
-// Vergleich liess sich durch einen simplen Trailing-Newline-Unterschied in der trustedPublicKey-Datei
-// umgehen (gleicher Schluessel, ein Byte mehr/weniger) -- dieser Check griff dann nicht, der Aufruf
-// fiel durch auf exit 8 statt exit 9. .trim() auf beiden Seiten, weil der PEM-Inhalt selbst nie
-// fuehrendes/folgendes Whitespace enthaelt -- nur Dateiartefakte werden dadurch ignoriert.
+// 04.12.2026 (A-043-Nachtrag 3, externer Kritiker -- echter Fund, Parity zu verify.py): der
+// .trim()-Vergleich aus dem vorigen Fix (29.11., Trailing-Newline) deckte nur Dateiartefakte ab,
+// nicht einen anders zeilenumbrochenen Base64-Koerper (z.B. 48 statt 60 Spalten) -- derselbe Key
+// matchte dann wieder nicht, Fallback auf exit 8 statt exit 9. normalizePem() existiert in dieser
+// Datei bereits fuer genau diesen Fall und wird an anderen Vergleichsstellen schon genutzt -- hier
+// bisher nicht. Ersetzt .trim() durch normalizePem() auf beiden Seiten; deckt Trailing-Newline
+// weiterhin ab (Normalform hat exakt einen trailing newline) UND jede Zeilenumbruch-Breite.
 function refuseIfExampleEvidenceKeyPinnedAsTrustAnchor(trustedPublicKey: string | undefined): boolean {
   if (trustedPublicKey === undefined) return false;
-  if (trustedPublicKey.trim() !== KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM.trim()) return false;
+  if (normalizePem(trustedPublicKey) !== normalizePem(KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM)) return false;
   console.error("refusing: the pinned trust anchor is the published example_evidence key (purpose=example_evidence in the trust anchor registry) -- it never signs real evidence and cannot serve as a trust anchor.");
   process.exitCode = 9;
   return true;

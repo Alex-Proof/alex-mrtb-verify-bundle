@@ -1041,17 +1041,17 @@ KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM = (
 )
 
 
-# 29.11.2026 (A-043-Nachtrag 2, externer Kritiker -- echter Fund): byte-exakter Vergleich liess
-# sich durch einen simplen Trailing-Newline-Unterschied in der --trusted-key-Datei umgehen (gleicher
-# Schluessel, ein Byte mehr/weniger) -- refuses_example_evidence_key_as_trust_anchor() griff dann
-# nicht, der Aufruf fiel durch auf den normalen exit-8-Klassifikationspfad statt auf exit 9. .strip()
-# auf beiden Seiten, weil der PEM-Inhalt selbst nie fuehrendes/folgendes Whitespace enthaelt -- nur
-# Dateiartefakte wie ein Editor-Trailing-Newline werden dadurch ignoriert, kein Teil des eigentlichen
-# Schluessels.
+# 04.12.2026 (A-043-Nachtrag 3, externer Kritiker -- echter Fund): der .strip()-Vergleich aus dem
+# vorigen Fix (29.11., Trailing-Newline) deckte nur Dateiartefakte ab, nicht einen anders
+# zeilenumbrochenen Base64-Koerper (z.B. 48 statt 60 Spalten) -- derselbe Key matchte dann wieder
+# nicht, Fallback auf exit 8 statt exit 9. normalize_pem() existiert in dieser Datei bereits fuer
+# genau diesen Fall (siehe oben) und wird an anderen Vergleichsstellen schon genutzt -- hier bisher
+# nicht. Ersetzt .strip() durch normalize_pem() auf beiden Seiten; deckt Trailing-Newline weiterhin
+# ab (Normalform hat exakt einen trailing newline) UND jede Zeilenumbruch-Breite.
 def refuses_example_evidence_key_as_trust_anchor(trusted_key: str | None) -> bool:
     if trusted_key is None:
         return False
-    return trusted_key.strip() == KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM.strip()
+    return normalize_pem(trusted_key) == normalize_pem(KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM)
 
 
 def verify(bundle: dict[str, Any], trusted_key: str | None = None, approval_key: str | None = None,
