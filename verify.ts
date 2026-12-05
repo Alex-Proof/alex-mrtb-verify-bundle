@@ -2547,6 +2547,19 @@ function claimLadderRank(ladder: EvidenceBundle["claim_ladder"]): number { retur
 const KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM =
   "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEATqY8KmBhobaGG59HQXIYWa29WKcaedX+5sjgxsgXu4M=\n-----END PUBLIC KEY-----\n";
 
+// 05.12.2026 (A-043-Nachtrag 4, externer Kritiker -- echter Fund): normalizePem() haelt das PEM-
+// Label (BEGIN/END-Zeile) als Teil des Vergleichswerts. Derselbe Base64-Koerper (identische DER-
+// Bytes), nur unter einem anderen Label neu verpackt (z.B. "RSA PUBLIC KEY" statt "PUBLIC KEY"),
+// matchte deshalb NICHT gegen KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM -- die Hart-Ablehnung liess
+// sich allein durch Umlabeln umgehen, obwohl der gepinnte Schluessel bytegleich der bekannte
+// example_evidence-Key war. Schluessel-Identitaet haengt an den DER-Bytes, nicht am PEM-Text/Label
+// -- pemKeyBody() vergleicht deshalb nur noch den kompaktierten Base64-Koerper.
+function pemKeyBody(pem: string): string {
+  const match = /^-----BEGIN [A-Z0-9 ]+-----([\s\S]*?)-----END [A-Z0-9 ]+-----/.exec(pem.trim());
+  const body = match ? match[1] : pem;
+  return body.replace(/\s+/g, "");
+}
+
 /** Der example_evidence-Key darf NIE als Haupt-Trust-Anchor (trustedPublicKey) gepinnt werden --
  *  wer das tut, hat sich offensichtlich geirrt (der Key signiert per Definition niemals echte
  *  Evidence). Laeuft VOR jeder Bundle-Pruefung, unabhaengig vom Bundle-Inhalt. */
@@ -2559,7 +2572,7 @@ const KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM =
 // weiterhin ab (Normalform hat exakt einen trailing newline) UND jede Zeilenumbruch-Breite.
 function refuseIfExampleEvidenceKeyPinnedAsTrustAnchor(trustedPublicKey: string | undefined): boolean {
   if (trustedPublicKey === undefined) return false;
-  if (normalizePem(trustedPublicKey) !== normalizePem(KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM)) return false;
+  if (pemKeyBody(trustedPublicKey) !== pemKeyBody(KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM)) return false;
   console.error("refusing: the pinned trust anchor is the published example_evidence key (purpose=example_evidence in the trust anchor registry) -- it never signs real evidence and cannot serve as a trust anchor.");
   process.exitCode = 9;
   return true;

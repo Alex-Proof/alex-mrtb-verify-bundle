@@ -1041,6 +1041,22 @@ KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM = (
 )
 
 
+# 05.12.2026 (A-043-Nachtrag 4, externer Kritiker -- echter Fund): normalize_pem() haelt das PEM-
+# Label (BEGIN/END-Zeile) als Teil des Vergleichswerts. Derselbe Base64-Koerper (identische DER-
+# Bytes), nur unter einem anderen Label neu verpackt (z.B. "RSA PUBLIC KEY" statt "PUBLIC KEY"),
+# matchte deshalb NICHT gegen KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM -- die Hart-Ablehnung liess
+# sich allein durch Umlabeln umgehen, obwohl der gepinnte Schluessel bytegleich der bekannte
+# example_evidence-Key war. Schluessel-Identitaet haengt an den DER-Bytes, nicht am PEM-Text/Label
+# -- pem_key_body() vergleicht deshalb nur noch den kompaktierten Base64-Koerper.
+_PEM_BODY = re.compile(r"-----BEGIN [A-Z0-9 ]+-----(.*?)-----END [A-Z0-9 ]+-----", re.S)
+
+
+def pem_key_body(pem: str) -> str:
+    match = _PEM_BODY.match(pem.strip())
+    body = match.group(1) if match else pem
+    return re.sub(r"\s+", "", body)
+
+
 # 04.12.2026 (A-043-Nachtrag 3, externer Kritiker -- echter Fund): der .strip()-Vergleich aus dem
 # vorigen Fix (29.11., Trailing-Newline) deckte nur Dateiartefakte ab, nicht einen anders
 # zeilenumbrochenen Base64-Koerper (z.B. 48 statt 60 Spalten) -- derselbe Key matchte dann wieder
@@ -1051,7 +1067,7 @@ KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM = (
 def refuses_example_evidence_key_as_trust_anchor(trusted_key: str | None) -> bool:
     if trusted_key is None:
         return False
-    return normalize_pem(trusted_key) == normalize_pem(KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM)
+    return pem_key_body(trusted_key) == pem_key_body(KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM)
 
 
 def verify(bundle: dict[str, Any], trusted_key: str | None = None, approval_key: str | None = None,
