@@ -127,6 +127,20 @@ export interface EvidenceBundle {
   // (nach observer_receipt), identische Definition zu receipts.server.ts im Alex-Monorepo. Nur die
   // Huelle wird hier gepruefte -- der innere gate-Wert selbst ist fuer den Verifier opak.
   epistemic_gate?: EpistemicGateAttestationV1;
+  // A-054 (29.11.2026, generischer Assistenten-Connector): identische Definition zu
+  // evidence/mrtb/evidenceBundle.server.ts im Alex-Monorepo (kein Shared Import, siehe
+  // Datei-Header). Teil der signierten Ed25519-Nutzlast, wenn vorhanden.
+  assistant_action_evidence?: AssistantActionEvidenceV1;
+}
+
+export interface AssistantActionEvidenceV1 {
+  schema_version: "assistant-action-evidence@1.0";
+  requesting_assistant_id: string;
+  requesting_assistant_instance?: string;
+  action_description: string;
+  action_digest: string;
+  action_payload: unknown;
+  requested_at: string;
 }
 
 // 08.11.2026 (Mirror-Sync-Nachtrag zum Mono-Repo-Commit, Memory
@@ -1498,6 +1512,10 @@ const WRITE_INTEGRITY_CAPABILITY = "memory.write.integrity@1.0";
 const TAMPER_EVIDENT_CAPABILITY = "memory.audit.tamper_evident@1.0";
 const RECOVERY_VERIFIED_CAPABILITY = "memory.recovery.verified@1.0";
 const DEVTASK_EXECUTION_CAPABILITY = "devtask.execution@1.0";
+// A-054 (29.11.2026, generischer Assistenten-Connector): identisch zu ASSISTANT_ACTION_CAPABILITY
+// in evidence/mrtb/evidenceBundle.server.ts im Alex-Monorepo (kein Shared Import).
+const ASSISTANT_ACTION_CAPABILITY = "assistant.action.request@1.0";
+const ASSISTANT_ACTION_REQUESTED_PREFIX = "assistant_action_requested:";
 // 06.11.2026 (Nachtrag zum unsupported_capability-Default-Deny, Issue #13): getCoreReadiness()
 // signiert einen reinen Signatur-Rundlauf-Probe damit, ohne je ein capability-spezifisches
 // trace_events-Format zu erzeugen.
@@ -2350,6 +2368,13 @@ export function deriveOutcomeFromTrace(capability: string, events: string[]): "v
     return chainBroken ? "failed" : "verified";
   }
 
+  // A-054 (29.11.2026, generischer Assistenten-Connector): identisch zu
+  // evaluateAssistantActionTraceOutcome() in evidence/mrtb/evidenceBundle.server.ts.
+  if (capability === ASSISTANT_ACTION_CAPABILITY) {
+    const requested = events.some((e) => e.startsWith(ASSISTANT_ACTION_REQUESTED_PREFIX));
+    return requested ? "verified" : "inconclusive";
+  }
+
   if (capability === RECOVERY_VERIFIED_CAPABILITY) {
     const recoveries = events
       .map((event) => {
@@ -2775,6 +2800,22 @@ export function verifyBundleObject(bundleIn: EvidenceBundle, trustedPublicKey?: 
     }
   }
 
+  // A-054 (29.11.2026, generischer Assistenten-Connector): identisch zu evidenceBundle.server.ts
+  // -- strukturelle Konsistenzpruefung VOR dem Trace-Outcome-Abgleich unten, damit ein Bundle ohne
+  // assistant_action_evidence nie als "inconclusive" durchlaeuft, sondern explizit abgelehnt wird.
+  if (bundle.capability === ASSISTANT_ACTION_CAPABILITY) {
+    if (!bundle.assistant_action_evidence) {
+      return { ok: false, reason: "missing_assistant_action_evidence" };
+    }
+    const expectedActionDigest = sha256Canonical(bundle.assistant_action_evidence.action_payload);
+    if (bundle.assistant_action_evidence.action_digest !== expectedActionDigest) {
+      return { ok: false, reason: "assistant_action_digest_mismatch" };
+    }
+    if (bundle.approval_attestation_required !== true) {
+      return { ok: false, reason: "missing_assistant_action_approval_required_flag" };
+    }
+  }
+
   // 06.11.2026 (externe Kritik, GitHub-Issue #13, mit Andre abgestimmt, nach einem echten
   // Testlauf-Fund auf "nur bei gepinntem trustedPublicKey" eingeschraenkt): eine capability
   // ausserhalb dieser 7 Konstanten liess den gesamten Trace-Outcome-Abgleich bisher ersatzlos aus
@@ -2792,7 +2833,8 @@ export function verifyBundleObject(bundleIn: EvidenceBundle, trustedPublicKey?: 
       bundle.capability === WRITE_INTEGRITY_CAPABILITY ||
       bundle.capability === TAMPER_EVIDENT_CAPABILITY ||
       bundle.capability === RECOVERY_VERIFIED_CAPABILITY ||
-      bundle.capability === DEVTASK_EXECUTION_CAPABILITY;
+      bundle.capability === DEVTASK_EXECUTION_CAPABILITY ||
+      bundle.capability === ASSISTANT_ACTION_CAPABILITY;
     if (!knownCapability && trustedPublicKey !== undefined) {
       return { ok: false, reason: `unsupported_capability:${bundle.capability}` };
     }
