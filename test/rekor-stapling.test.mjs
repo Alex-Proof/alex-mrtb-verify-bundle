@@ -219,7 +219,10 @@ test("checkSignerNotRevokedAfterEvidenceTime: rejects a record with a forged (un
   };
   const consensus = {
     purpose: "evidence_package", channels: [], agreed_key_id: "revoked-key",
-    agreed_public_key_pem: "irrelevant", agreement_count: 1, total_channels: 1, divergent: false,
+    // 07.12.2026 (siehe checkSignerNotRevokedAfterEvidenceTime()-Kommentar in verify.ts): der
+    // Record-Lookup vergleicht jetzt DER-Bytes (sameKeyMaterial) statt Text-key_id --
+    // agreed_public_key_pem muss deshalb zum Record passen, nicht mehr nur "irrelevant".
+    agreed_public_key_pem: publicKey, agreement_count: 1, total_channels: 1, divergent: false,
     revocations: [record],
   };
   const result = await checkSignerNotRevokedAfterEvidenceTime(consensus, null);
@@ -242,10 +245,15 @@ const GRANDFATHERED_RECORD = {
   replaced_by: "ed25519:8ebca0b6c3f238df04a39dd17ad030c958577f4dc56b9038dc03f6eb87327a94",
 };
 
-function consensusWith(revocations, agreedKeyId) {
+// 07.12.2026 (siehe checkSignerNotRevokedAfterEvidenceTime()-Kommentar in verify.ts): der
+// Record-Lookup vergleicht jetzt DER-Bytes (sameKeyMaterial) statt Text-key_id --
+// agreedPublicKeyPem muss deshalb explizit zum jeweiligen Record passen (oder bewusst NICHT
+// passen, siehe Mismatch-Test unten); "irrelevant" bleibt der Default fuer Faelle, die gar keinen
+// Match brauchen/wollen.
+function consensusWith(revocations, agreedKeyId, agreedPublicKeyPem = "irrelevant") {
   return {
     purpose: "evidence_package", channels: [], agreed_key_id: agreedKeyId,
-    agreed_public_key_pem: "irrelevant", agreement_count: 1, total_channels: 1, divergent: false,
+    agreed_public_key_pem: agreedPublicKeyPem, agreement_count: 1, total_channels: 1, divergent: false,
     revocations,
   };
 }
@@ -259,21 +267,21 @@ function consensusWith(revocations, agreedKeyId) {
 // new approval gate, same as before this hardening.
 test("checkSignerNotRevokedAfterEvidenceTime: lets the grandfathered entry through the now doubly-attested allowlist gate, but blocks evidence after the effective revocation", async () => {
   const result = await checkSignerNotRevokedAfterEvidenceTime(
-    consensusWith([GRANDFATHERED_RECORD], GRANDFATHERED_RECORD.key_id), "2026-10-01T00:00:00.000Z",
+    consensusWith([GRANDFATHERED_RECORD], GRANDFATHERED_RECORD.key_id, GRANDFATHERED_RECORD.public_key_pem), "2026-10-01T00:00:00.000Z",
   );
   assert.deepEqual(result, { ok: false, reason: "signer_key_revoked_before_evidence_time" });
 });
 
 test("checkSignerNotRevokedAfterEvidenceTime: lets evidence before the effective revocation through the now doubly-attested allowlist gate", async () => {
   const result = await checkSignerNotRevokedAfterEvidenceTime(
-    consensusWith([GRANDFATHERED_RECORD], GRANDFATHERED_RECORD.key_id), "2026-08-31T00:00:00.000Z",
+    consensusWith([GRANDFATHERED_RECORD], GRANDFATHERED_RECORD.key_id, GRANDFATHERED_RECORD.public_key_pem), "2026-08-31T00:00:00.000Z",
   );
   assert.deepEqual(result, { ok: true });
 });
 
 test("checkSignerNotRevokedAfterEvidenceTime: without an evidence timestamp, no time comparison is possible and it honestly lets it through", async () => {
   const result = await checkSignerNotRevokedAfterEvidenceTime(
-    consensusWith([GRANDFATHERED_RECORD], GRANDFATHERED_RECORD.key_id), null,
+    consensusWith([GRANDFATHERED_RECORD], GRANDFATHERED_RECORD.key_id, GRANDFATHERED_RECORD.public_key_pem), null,
   );
   assert.deepEqual(result, { ok: true });
 });
@@ -311,7 +319,7 @@ test("checkSignerNotRevokedAfterEvidenceTime: rejects a record freshly minted TO
 test("checkSignerNotRevokedAfterEvidenceTime: lets one of the four real, pre-frozen pre-cutoff entries through the doubly-attested allowlist gate (content hash + Rekor inclusion proof + human-approval signature)", async () => {
   assert.equal(revocationRecordContentHash(GRANDFATHERED_RECORD), "947bf43969e8e1e0899169a1cc9260f868f0b74479b4b46a3d879506d1f4b684");
   const result = await checkSignerNotRevokedAfterEvidenceTime(
-    consensusWith([GRANDFATHERED_RECORD], GRANDFATHERED_RECORD.key_id), "2026-09-01T00:00:00.000Z",
+    consensusWith([GRANDFATHERED_RECORD], GRANDFATHERED_RECORD.key_id, GRANDFATHERED_RECORD.public_key_pem), "2026-09-01T00:00:00.000Z",
   );
   assert.deepEqual(result, { ok: true });
 });

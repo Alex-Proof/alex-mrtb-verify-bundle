@@ -1057,6 +1057,24 @@ def pem_key_body(pem: str) -> str:
     return re.sub(r"\s+", "", body)
 
 
+# 07.12.2026 (A-052/A-043-Nachtrag, externer Kritiker -- echter Fund, Parity zu alex-core
+# same_key_material()/sameKeyMaterial()): pem_key_body() allein vergleicht noch den Base64-TEXT,
+# nicht die dekodierten DER-Bytes. Die letzten 1-2 Base64-Zeichen vor dem Padding tragen ungenutzte
+# Bits, die laut Spec 0 sein muessen, von Decodern aber ignoriert werden -- zwei Base64-Strings
+# koennen sich allein in diesen Bits unterscheiden und trotzdem denselben Schluessel dekodieren.
+# Eine so umkodierte Variante des example_evidence-Keys umging sowohl
+# refuses_example_evidence_key_as_trust_anchor() als auch die classification-Herleitung unten, wenn
+# nur der Text verglichen wurde. Der Base64-Koerper wird direkt zu Bytes dekodiert und byteweise
+# verglichen, deckt Label- und Padding-Bit-Bypass gleichzeitig ab.
+def same_key_material(pem_a: str, pem_b: str) -> bool:
+    try:
+        der_a = base64.b64decode(pem_key_body(pem_a), validate=False)
+        der_b = base64.b64decode(pem_key_body(pem_b), validate=False)
+        return len(der_a) > 0 and der_a == der_b
+    except Exception:
+        return False
+
+
 # 04.12.2026 (A-043-Nachtrag 3, externer Kritiker -- echter Fund): der .strip()-Vergleich aus dem
 # vorigen Fix (29.11., Trailing-Newline) deckte nur Dateiartefakte ab, nicht einen anders
 # zeilenumbrochenen Base64-Koerper (z.B. 48 statt 60 Spalten) -- derselbe Key matchte dann wieder
@@ -1064,10 +1082,13 @@ def pem_key_body(pem: str) -> str:
 # genau diesen Fall (siehe oben) und wird an anderen Vergleichsstellen schon genutzt -- hier bisher
 # nicht. Ersetzt .strip() durch normalize_pem() auf beiden Seiten; deckt Trailing-Newline weiterhin
 # ab (Normalform hat exakt einen trailing newline) UND jede Zeilenumbruch-Breite.
+# 07.12.2026 (siehe same_key_material()-Kommentar oben): DER-Vergleich statt Text-Vergleich -- eine
+# per Padding-Bits umkodierte Variante des example_evidence-Keys umging sonst diese
+# Hart-Ablehnung trotz identischem DER.
 def refuses_example_evidence_key_as_trust_anchor(trusted_key: str | None) -> bool:
     if trusted_key is None:
         return False
-    return pem_key_body(trusted_key) == pem_key_body(KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM)
+    return same_key_material(trusted_key, KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM)
 
 
 def verify(bundle: dict[str, Any], trusted_key: str | None = None, approval_key: str | None = None,
@@ -1123,7 +1144,6 @@ def verify(bundle: dict[str, Any], trusted_key: str | None = None, approval_key:
     # gegen die normalisierte Form, embedded selbst bleibt fuer die Signaturpruefung unveraendert.
     normalized_embedded = normalize_pem(embedded) if isinstance(embedded, str) else embedded
     normalized_trusted_key = normalize_pem(trusted_key) if trusted_key is not None else None
-    normalized_example_evidence_key = normalize_pem(example_evidence_key) if example_evidence_key is not None else None
     # 27.11.2026 (A-043, externer Pruefer -- echter Fund, Parity zu verifyBundleObject() in
     # verify.ts): classification muss VOR jeder schema-spezifischen Pinning-Pruefung feststehen,
     # nicht nur im Legacy-elif unten -- der is_v2-Zweig hatte vorher GAR KEINEN Klassifikations-
@@ -1133,8 +1153,12 @@ def verify(bundle: dict[str, Any], trusted_key: str | None = None, approval_key:
     # 28.11.2026: der hartcodierte Konstanten-Key gilt IMMER zusaetzlich zum optionalen
     # --example-evidence-key-Flag -- kein Flag mehr noetig, siehe
     # KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM-Kommentar oben.
-    if normalized_embedded == normalize_pem(KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM) or (
-        normalized_example_evidence_key is not None and normalized_embedded == normalized_example_evidence_key
+    # 07.12.2026 (siehe same_key_material()-Kommentar oben): DER-Vergleich statt Text-Vergleich --
+    # eine per Padding-Bits umkodierte Variante des example_evidence-Keys umging sonst diese
+    # Klassifikation. Kein normalize_pem()-Zwischenwert mehr noetig.
+    if isinstance(embedded, str) and (
+        same_key_material(embedded, KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM)
+        or (example_evidence_key is not None and same_key_material(embedded, example_evidence_key))
     ):
         classification = "example_evidence_only"
     if is_v2:
