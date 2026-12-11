@@ -99,19 +99,23 @@ def sha256_text(value: str) -> str:
 _PEM_BLOCK = re.compile(r"-----BEGIN ([A-Z0-9 ]+)-----(.*?)-----END \1-----", re.S)
 
 
+# 11.12.2026 (externer Kritiker -- echter Fund, Parity zu alex-core): validate=False ignoriert
+# ungueltige Zeichen im Koerper stillschweigend (ein Stoerzeichen ergibt dieselben Bytes wie ohne),
+# waehrend ein echter PEM-Loader (cryptography/OpenSSL) dasselbe PEM ablehnt. validate=True wirft
+# bei ungueltigen Zeichen, der except-Fallback greift dann wie bisher.
 def _canonical_key_body_for_hash(pem: str) -> str:
     match = _PEM_BLOCK.match(pem.strip())
     if not match:
         return pem.replace("\r\n", "\n")
-    label, body = match.group(1), match.group(2)
+    body = match.group(2)
     compact_body = re.sub(r"\s+", "", body)
     try:
-        canonical_body = base64.b64encode(base64.b64decode(compact_body, validate=False)).decode("ascii")
+        canonical_body = base64.b64encode(base64.b64decode(compact_body, validate=True)).decode("ascii")
         if not canonical_body:
             canonical_body = compact_body
     except Exception:
         canonical_body = compact_body
-    return f"-----BEGIN {label}-----\n{canonical_body}\n-----END {label}-----\n"
+    return f"-----BEGIN PUBLIC KEY-----\n{canonical_body}\n-----END PUBLIC KEY-----\n"
 
 
 def key_id(pem: str) -> str:
@@ -153,8 +157,8 @@ def _pem_key_body(pem: str) -> str:
 
 def same_key_material(pem_a: str, pem_b: str) -> bool:
     try:
-        der_a = base64.b64decode(_pem_key_body(pem_a), validate=False)
-        der_b = base64.b64decode(_pem_key_body(pem_b), validate=False)
+        der_a = base64.b64decode(_pem_key_body(pem_a), validate=True)
+        der_b = base64.b64decode(_pem_key_body(pem_b), validate=True)
         return len(der_a) > 0 and der_a == der_b
     except Exception:
         return False

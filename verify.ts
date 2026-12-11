@@ -2446,25 +2446,41 @@ export function deriveOutcomeFromTrace(capability: string, events: string[]): "v
   return "inconclusive";
 }
 
+// 11.12.2026 (externer Kritiker -- echter Fund): Buffer.from(str, "base64") wirft nie -- ein
+// Stoerzeichen im Koerper (z.B. ein eingestreutes "*") wird beim Decode stillschweigend ignoriert,
+// das Ergebnis ist bytegleich zum unveraenderten Koerper. Ein echter PEM-Parser (OpenSSL/Node
+// crypto.createPublicKey) laedt dasselbe PEM dagegen gar nicht. isStrictBase64() erzwingt denselben
+// Massstab (Alphabet + Laenge/Padding-Form), bevor canonicalKeyBodyForHash()/sameKeyMaterial() Bytes
+// vergleichen.
+function isStrictBase64(value: string): boolean {
+  return /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value);
+}
+
 // 09.12.2026 (A-078-Nachtrag, externer Kritiker -- echter Fund, Parity zu alex-core): hasht NICHT
 // die rohen DER-Bytes (das aendert die Hash-BASIS fuer JEDEN jemals ausgestellten signer_key_id,
 // ein bereits einmal in alex-core probierter und zurueckgerollter Breaking-Change-Ansatz), sondern
 // den per Base64-Decode->Encode-Roundtrip kanonisierten PEM-TEXT -- fuer jeden heute gespeicherten
 // Key (Standard-Encoder liefern immer die kanonische Form) ein No-Op, nur eine per ungenutzten
 // Padding-Bits umkodierte Variante wird auf dieselbe kanonische Form zurueckgefuehrt.
+//
+// 11.12.2026 (externer Kritiker -- echter Fund, Parity zu alex-core): hielt bisher das geparste
+// PEM-Label als Teil des gehashten Werts. sameKeyMaterial()/pemKeyBody() vergleichen DER-Bytes
+// label-unabhaengig, dieser Hash war aber label-ABHAENGIG: derselbe Schluessel, nur umgelabelt,
+// ergab einen anderen signer_key_id und las dann untrusted_signer, obwohl sameKeyMaterial() ihn
+// korrekt als identisch erkennt. Jeder in dieser Codebase tatsaechlich ausgestellte Schluessel ist
+// Ed25519/SPKI und wird deshalb immer mit Label "PUBLIC KEY" exportiert -- das Label hier
+// hartcodiert auf "PUBLIC KEY" zu setzen ist fuer jeden heute gespeicherten Schluessel ein No-Op
+// (kein Breaking Change), macht den Hash aber label-unabhaengig.
 function canonicalKeyBodyForHash(pem: string): string {
-  const match = /^-----BEGIN ([A-Z0-9 ]+)-----([\s\S]*?)-----END \1-----/.exec(pem.trim());
+  const match = /^-----BEGIN [A-Z0-9 ]+-----([\s\S]*?)-----END [A-Z0-9 ]+-----/.exec(pem.trim());
   if (!match) return pem.replace(/\r\n/g, "\n");
-  const [, label, body] = match;
-  const compactBody = body.replace(/\s+/g, "");
+  const compactBody = match[1].replace(/\s+/g, "");
   let canonicalBody = compactBody;
-  try {
+  if (isStrictBase64(compactBody)) {
     const der = Buffer.from(compactBody, "base64");
     if (der.length > 0) canonicalBody = der.toString("base64");
-  } catch {
-    // unparseable Base64: Fallback auf den nur whitespace-bereinigten Koerper (wie bisher).
   }
-  return `-----BEGIN ${label}-----\n${canonicalBody}\n-----END ${label}-----\n`;
+  return `-----BEGIN PUBLIC KEY-----\n${canonicalBody}\n-----END PUBLIC KEY-----\n`;
 }
 
 function evidenceSignerKeyId(publicKey: string): string {
@@ -2508,8 +2524,11 @@ function pemKeyBody(pem: string): string {
 
 function sameKeyMaterial(pemA: string, pemB: string): boolean {
   try {
-    const derA = Buffer.from(pemKeyBody(pemA), "base64");
-    const derB = Buffer.from(pemKeyBody(pemB), "base64");
+    const bodyA = pemKeyBody(pemA);
+    const bodyB = pemKeyBody(pemB);
+    if (!isStrictBase64(bodyA) || !isStrictBase64(bodyB)) return false;
+    const derA = Buffer.from(bodyA, "base64");
+    const derB = Buffer.from(bodyB, "base64");
     return derA.length > 0 && derA.equals(derB);
   } catch {
     return false;
