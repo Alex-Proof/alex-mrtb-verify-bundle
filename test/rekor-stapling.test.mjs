@@ -286,15 +286,24 @@ test("checkSignerNotRevokedAfterEvidenceTime: without an evidence timestamp, no 
   assert.deepEqual(result, { ok: true });
 });
 
+// 11.12.2026: these two records previously used public_key_pem: "irrelevant" because the lookup
+// below used to match on key_id text alone. Since c3fbeb6 (DER-byte match via sameKeyMaterial())
+// that placeholder is no longer a valid PEM body (fails isStrictBase64()) and can never match
+// itself, falsely returning ok:true regardless of this test's actual revocation logic. A real,
+// self-consistent dummy key (irrelevant WHICH key, only that record and consensus report the
+// same one) restores the intended test: these two cases probe the stapling-cutoff/grandfathering
+// branch, not key identity.
+const DUMMY_REVOKED_KEY_PEM = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAVDRDhgaVxisHChAYs87QH5R9+Kez6x4/vBtI+pad3Ng=\n-----END PUBLIC KEY-----\n";
+
 // 07.11.2026 (SaSame/DM follow-up: "revoked and never-logged look the same" as long as
 // submission is optional). Since REKOR_STAPLING_MANDATORY_SINCE, a missing rekor_tlog_entry may
 // no longer silently fall back to revoked_at.
 test("checkSignerNotRevokedAfterEvidenceTime: rejects a revocation after the stapling cutoff without a rekor_tlog_entry, instead of trusting revoked_at", async () => {
   const record = {
-    key_id: "revoked-key", public_key_pem: "irrelevant", valid_from: "2019-01-01T00:00:00.000Z",
+    key_id: "revoked-key", public_key_pem: DUMMY_REVOKED_KEY_PEM, valid_from: "2019-01-01T00:00:00.000Z",
     revoked_at: "2026-11-07T00:00:00.000Z", reason: "test", replaced_by: null,
   };
-  const result = await checkSignerNotRevokedAfterEvidenceTime(consensusWith([record], "revoked-key"), "2026-11-08T00:00:00.000Z");
+  const result = await checkSignerNotRevokedAfterEvidenceTime(consensusWith([record], "revoked-key", DUMMY_REVOKED_KEY_PEM), "2026-11-08T00:00:00.000Z");
   assert.deepEqual(result, { ok: false, reason: "revocation_missing_rekor_proof_not_grandfathered" });
 });
 
@@ -305,10 +314,10 @@ test("checkSignerNotRevokedAfterEvidenceTime: rejects a revocation after the sta
 // real, pre-frozen pre-cutoff entries -- independent of the claimed date.
 test("checkSignerNotRevokedAfterEvidenceTime: rejects a record freshly minted TODAY with a backdated revoked_at -- no more automatic grandfathering via the date field alone", async () => {
   const record = {
-    key_id: "revoked-key", public_key_pem: "irrelevant", valid_from: "2019-01-01T00:00:00.000Z",
+    key_id: "revoked-key", public_key_pem: DUMMY_REVOKED_KEY_PEM, valid_from: "2019-01-01T00:00:00.000Z",
     revoked_at: "2026-10-15T00:00:00.000Z", reason: "freshly minted, but with an old date", replaced_by: null,
   };
-  const result = await checkSignerNotRevokedAfterEvidenceTime(consensusWith([record], "revoked-key"), "2026-11-08T00:00:00.000Z");
+  const result = await checkSignerNotRevokedAfterEvidenceTime(consensusWith([record], "revoked-key", DUMMY_REVOKED_KEY_PEM), "2026-11-08T00:00:00.000Z");
   assert.deepEqual(result, { ok: false, reason: "revocation_missing_rekor_proof_not_grandfathered" });
 });
 
