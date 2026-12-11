@@ -2570,10 +2570,23 @@ function pemKeyBody(pem: string): string {
 // (Label-abhaengiger Parser, siehe alex-core-Kommentar) -- stattdessen der Base64-Koerper
 // (label-unabhaengig, wie pemKeyBody() ihn liefert) direkt zu Bytes dekodiert und byteweise
 // verglichen, deckt Label- und Padding-Bit-Bypass gleichzeitig ab.
+//
+// 11.12.2026 (externer Kritiker -- echter Fund, Parity zu alex-core): Buffer.from(str, "base64")
+// wirft nie -- ein Stoerzeichen im Koerper (z.B. ein eingestreutes "*") wird beim Decode
+// stillschweigend ignoriert, das Ergebnis ist bytegleich zum unveraenderten Koerper. Ein echter
+// PEM-Parser (OpenSSL/Node crypto.createPublicKey) laedt dasselbe PEM dagegen gar nicht.
+// isStrictBase64() erzwingt denselben Massstab (Alphabet + Laenge/Padding-Form) vor dem Decode.
+function isStrictBase64(value: string): boolean {
+  return /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value);
+}
+
 function sameKeyMaterial(pemA: string, pemB: string): boolean {
   try {
-    const derA = Buffer.from(pemKeyBody(pemA), "base64");
-    const derB = Buffer.from(pemKeyBody(pemB), "base64");
+    const bodyA = pemKeyBody(pemA);
+    const bodyB = pemKeyBody(pemB);
+    if (!isStrictBase64(bodyA) || !isStrictBase64(bodyB)) return false;
+    const derA = Buffer.from(bodyA, "base64");
+    const derB = Buffer.from(bodyB, "base64");
     return derA.length > 0 && derA.equals(derB);
   } catch {
     return false;

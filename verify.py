@@ -1068,8 +1068,8 @@ def pem_key_body(pem: str) -> str:
 # verglichen, deckt Label- und Padding-Bit-Bypass gleichzeitig ab.
 def same_key_material(pem_a: str, pem_b: str) -> bool:
     try:
-        der_a = base64.b64decode(pem_key_body(pem_a), validate=False)
-        der_b = base64.b64decode(pem_key_body(pem_b), validate=False)
+        der_a = base64.b64decode(pem_key_body(pem_a), validate=True)
+        der_b = base64.b64decode(pem_key_body(pem_b), validate=True)
         return len(der_a) > 0 and der_a == der_b
     except Exception:
         return False
