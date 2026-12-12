@@ -90,8 +90,36 @@ def sha256_text(value: str) -> str:
     return sha256_bytes(value.encode("utf-8"))
 
 
+# 12.12.2026 (A-078-Nachtrag, Parity-Port aus alex-core, siehe docs/ASSUMPTIONS.md A-078 dort):
+# key_id() hashte bisher den rohen PEM-Text direkt -- label-ABHAENGIG. Derselbe Ed25519-Schluessel,
+# nur mit anderem PEM-Label oder anderer Zeilenumbruch-Breite re-exportiert, ergab einen anderen
+# key_id-Hash und wurde faelschlich als untrusted_signer verworfen, obwohl es derselbe Schluessel
+# war. 1:1 aus alex-core's packages/langchain-alex/src/langchain_alex/_verifier.py portiert (dort
+# bereits verifiziert): _PEM_BODY (KEINE Backreference zwischen BEGIN/END-Label, anders als
+# normalize_pem()s _PEM_BLOCK unten) + hartcodiertes "PUBLIC KEY"-Label + Base64-Decode->Encode-
+# Roundtrip bei strikt gueltigem Base64 (neutralisiert ungenutzte Padding-Bits). Fuer jeden heute
+# in diesem Repo erzeugten/gespeicherten Schluessel ist das ein No-Op -- kein Breaking Change fuer
+# bestehende key_id-Werte.
+_PEM_BODY = re.compile(r"-----BEGIN [A-Z0-9 ]+-----(.*?)-----END [A-Z0-9 ]+-----", re.S)
+
+
+def _canonical_key_body_for_hash(pem: str) -> str:
+    match = _PEM_BODY.match(pem.strip())
+    if not match:
+        return pem.replace("\r\n", "\n")
+    body = match.group(1)
+    compact_body = re.sub(r"\s+", "", body)
+    try:
+        canonical_body = base64.b64encode(base64.b64decode(compact_body, validate=True)).decode("ascii")
+        if not canonical_body:
+            canonical_body = compact_body
+    except Exception:
+        canonical_body = compact_body
+    return f"-----BEGIN PUBLIC KEY-----\n{canonical_body}\n-----END PUBLIC KEY-----\n"
+
+
 def key_id(pem: str) -> str:
-    return "ed25519:" + sha256_text(pem)
+    return "ed25519:" + sha256_text(_canonical_key_body_for_hash(pem))
 
 
 # 27.11.2026 (Robustheits-Fund, Parity zu normalize_pem() in alex-core's _verifier.py): PEM

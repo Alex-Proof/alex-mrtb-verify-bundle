@@ -2430,8 +2430,38 @@ export function deriveOutcomeFromTrace(capability: string, events: string[]): "v
   return "inconclusive";
 }
 
-function evidenceSignerKeyId(publicKey: string): string {
-  return `ed25519:${createHash("sha256").update(publicKey).digest("hex")}`;
+// 12.12.2026 (A-078-Nachtrag, Parity-Port aus alex-core, siehe docs/ASSUMPTIONS.md A-078 dort):
+// evidenceSignerKeyId() hashte bisher den rohen publicKey-Text direkt -- label-ABHAENGIG. Derselbe
+// Ed25519-Schluessel, nur mit anderem PEM-Label oder anderer Zeilenumbruch-Breite re-exportiert,
+// ergab einen anderen signer_key_id-Hash und wurde faelschlich als untrusted_signer verworfen,
+// obwohl es derselbe Schluessel war. 1:1 aus alex-core's tools/verify-bundle/verify.ts portiert
+// (dort bereits verifiziert): canonicalKeyBodyForHash() normalisiert Label (hartcodiert "PUBLIC
+// KEY" -- jeder in dieser Codebase ausgestellte Schluessel ist Ed25519/SPKI, deshalb kein Breaking
+// Change), entfernt Whitespace im Base64-Koerper, und fuehrt bei strikt gueltigem Base64 zusaetzlich
+// einen Decode->Encode-Roundtrip durch (macht ungenutzte Padding-Bits neutral). Fuer jeden heute
+// in diesem Repo erzeugten/gespeicherten Schluessel ist das ein No-Op (empirisch gegengeprueft:
+// frisch generierte Node-Ed25519-PEMs sind bereits in dieser kanonischen Form) -- kein Breaking
+// Change fuer bestehende signer_key_id-Werte.
+function isStrictBase64(value: string): boolean {
+  return /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value);
+}
+
+function canonicalKeyBodyForHash(pem: string): string {
+  const match = /^-----BEGIN [A-Z0-9 ]+-----([\s\S]*?)-----END [A-Z0-9 ]+-----/.exec(pem.trim());
+  if (!match) return pem.replace(/\r\n/g, "\n");
+  const compactBody = match[1].replace(/\s+/g, "");
+  let canonicalBody = compactBody;
+  if (isStrictBase64(compactBody)) {
+    const der = Buffer.from(compactBody, "base64");
+    if (der.length > 0) canonicalBody = der.toString("base64");
+  }
+  return `-----BEGIN PUBLIC KEY-----\n${canonicalBody}\n-----END PUBLIC KEY-----\n`;
+}
+
+// export: Testbarkeit der Hash-Identitaet selbst, unabhaengig vom getrennten, bereits in PR #54
+// (fix/a043-refuse-gate-pem-normalize) behandelten sameKeyMaterial()-Vergleich im Trust-Gate.
+export function evidenceSignerKeyId(publicKey: string): string {
+  return `ed25519:${createHash("sha256").update(canonicalKeyBodyForHash(publicKey)).digest("hex")}`;
 }
 
 // 27.11.2026 (Robustheits-Fund, Parity zu normalizePem() in alex-core's verify.ts): PEM comparisons
