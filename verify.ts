@@ -62,7 +62,7 @@ function sha256(value: string | Buffer): string { return createHash("sha256").up
 
 export function verifyValidationAttestation(attestation: ValidationAttestationV1, trustedPublicKey: string, expectedCommit: string): { ok: boolean; reason?: string } {
   const { signature, public_key, signer_key_id, ...payload } = attestation;
-  if (public_key !== trustedPublicKey || signer_key_id !== `ed25519:${sha256(trustedPublicKey)}`) return { ok: false, reason: "untrusted_evidence_runner" };
+  if (!sameKeyMaterial(public_key, trustedPublicKey) || signer_key_id !== evidenceSignerKeyId(normalizePem(trustedPublicKey))) return { ok: false, reason: "untrusted_evidence_runner" };
   if (attestation.schema_version !== "validation-attestation@1.0" || attestation.repository_commit !== expectedCommit) return { ok: false, reason: "validation_scope_mismatch" };
   if (attestation.environment_sha256 !== sha256(canonical(attestation.environment))) return { ok: false, reason: "environment_hash_mismatch" };
   if (![attestation.stdout_sha256, attestation.stderr_sha256, attestation.report_sha256].every(h => /^[a-f0-9]{64}$/.test(h))) return { ok: false, reason: "invalid_report_hash" };
@@ -73,7 +73,7 @@ export function verifyValidationAttestation(attestation: ValidationAttestationV1
 
 export function verifyReviewerAttestation(attestation: ReviewerAttestationV1, trustedPublicKey: string, bundleBytes: Buffer, validationBytes: Buffer): { ok: boolean; reason?: string } {
   const { signature, public_key, reviewer_key_id, ...payload } = attestation;
-  if (public_key !== trustedPublicKey || reviewer_key_id !== `ed25519:${sha256(trustedPublicKey)}`) return { ok: false, reason: "untrusted_reviewer" };
+  if (!sameKeyMaterial(public_key, trustedPublicKey) || reviewer_key_id !== evidenceSignerKeyId(normalizePem(trustedPublicKey))) return { ok: false, reason: "untrusted_reviewer" };
   if (attestation.bundle_sha256 !== sha256(bundleBytes) || attestation.validation_attestation_sha256 !== sha256(validationBytes)) return { ok: false, reason: "review_scope_mismatch" };
   if (!verify(null, Buffer.from(canonical(payload)), public_key, Buffer.from(signature, "base64"))) return { ok: false, reason: "invalid_reviewer_signature" };
   if (attestation.decision !== "approved") return { ok: false, reason: "review_rejected" };
@@ -367,7 +367,7 @@ export function verifyEpistemicGateBinding(bundleIn: EvidenceBundle, trustedPubl
   if (!bundle.epistemic_gate) return { ok: false, reason: "epistemic_gate_not_attached" };
   const { epistemic_gate, ...withoutGate } = bundle;
   const { signature, public_key, signer_key_id, ...payload } = epistemic_gate;
-  if (public_key !== trustedPublicKey || signer_key_id !== evidenceSignerKeyId(trustedPublicKey)) {
+  if (!sameKeyMaterial(public_key, trustedPublicKey) || signer_key_id !== evidenceSignerKeyId(normalizePem(trustedPublicKey))) {
     return { ok: false, reason: "untrusted_epistemic_gate_signer" };
   }
   const expectedBundleSha256 = sha256(JSON.stringify(withoutGate));
@@ -2453,6 +2453,25 @@ function normalizePem(pem: string): string {
   const [, label, body] = match;
   const compactBody = body.replace(/\s+/g, "");
   return `-----BEGIN ${label}-----\n${compactBody}\n-----END ${label}-----\n`;
+}
+
+// 12.12.2026 (A-078-Nachtrag 3, PR #59, Parity zu alex-core's verify.ts A-052/A-075): DER-Byte-
+// Vergleich statt rohem PEM-Text-Vergleich -- ein label-umgepacktes, aber identisches public_key
+// scheiterte sonst faelschlich an untrusted_evidence_runner/untrusted_reviewer/
+// untrusted_epistemic_gate_signer.
+const _PEM_BODY = /^-----BEGIN [A-Z0-9 ]+-----([\s\S]*?)-----END [A-Z0-9 ]+-----/;
+function pemKeyBody(pem: string): string {
+  const match = _PEM_BODY.exec(pem.trim());
+  return (match ? match[1] : pem).replace(/\s+/g, "");
+}
+function isStrictBase64(value: string): boolean {
+  return /^[A-Za-z0-9+/]*={0,2}$/.test(value) && value.length % 4 === 0;
+}
+function sameKeyMaterial(a: string, b: string): boolean {
+  const bodyA = pemKeyBody(a);
+  const bodyB = pemKeyBody(b);
+  if (!isStrictBase64(bodyA) || !isStrictBase64(bodyB)) return false;
+  return Buffer.from(bodyA, "base64").equals(Buffer.from(bodyB, "base64"));
 }
 
 function riskRank(riskClass: string | null | undefined): number {
