@@ -2483,7 +2483,9 @@ function canonicalKeyBodyForHash(pem: string): string {
   return `-----BEGIN PUBLIC KEY-----\n${canonicalBody}\n-----END PUBLIC KEY-----\n`;
 }
 
-function evidenceSignerKeyId(publicKey: string): string {
+// export: Testbarkeit der Hash-Identitaet selbst, unabhaengig vom getrennten, bereits in PR #54
+// (fix/a043-refuse-gate-pem-normalize) behandelten sameKeyMaterial()-Vergleich im Trust-Gate.
+export function evidenceSignerKeyId(publicKey: string): string {
   return `ed25519:${createHash("sha256").update(canonicalKeyBodyForHash(publicKey)).digest("hex")}`;
 }
 

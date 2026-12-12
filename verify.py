@@ -96,7 +96,15 @@ def sha256_text(value: str) -> str:
 # per Base64-Decode->Encode-Roundtrip kanonisierten PEM-TEXT -- fuer jeden heute gespeicherten
 # Schluessel (Standard-Encoder liefern immer die kanonische Form) ein No-Op, nur eine per
 # ungenutzten Padding-Bits umkodierte Variante wird auf dieselbe kanonische Form zurueckgefuehrt.
-_PEM_BLOCK = re.compile(r"-----BEGIN ([A-Z0-9 ]+)-----(.*?)-----END \1-----", re.S)
+#
+# 12.12.2026 (A-078-Nachtrag, Parity-Port aus alex-core, siehe docs/ASSUMPTIONS.md A-078 dort):
+# eigene Regex _PEM_BODY statt des wiederverwendeten _PEM_BLOCK unten -- _PEM_BLOCK traegt eine
+# Backreference (\1) zwischen BEGIN/END-Label und matcht deshalb NICHT bei einem (fehlerhaft)
+# verschieden gelabelten PEM. _canonical_key_body_for_hash() will label-UNABHAENGIG sein (das
+# Ausgabelabel ist ohnehin hartcodiert "PUBLIC KEY"), braucht also eine Regex ohne diese
+# Backreference-Kopplung. _PEM_BLOCK selbst bleibt unveraendert fuer normalize_pem() (dort ist die
+# Backreference richtig, weil das Original-Label erhalten werden soll).
+_PEM_BODY = re.compile(r"-----BEGIN [A-Z0-9 ]+-----(.*?)-----END [A-Z0-9 ]+-----", re.S)
 
 
 # 11.12.2026 (externer Kritiker -- echter Fund, Parity zu alex-core): validate=False ignoriert
@@ -104,10 +112,10 @@ _PEM_BLOCK = re.compile(r"-----BEGIN ([A-Z0-9 ]+)-----(.*?)-----END \1-----", re
 # waehrend ein echter PEM-Loader (cryptography/OpenSSL) dasselbe PEM ablehnt. validate=True wirft
 # bei ungueltigen Zeichen, der except-Fallback greift dann wie bisher.
 def _canonical_key_body_for_hash(pem: str) -> str:
-    match = _PEM_BLOCK.match(pem.strip())
+    match = _PEM_BODY.match(pem.strip())
     if not match:
         return pem.replace("\r\n", "\n")
-    body = match.group(2)
+    body = match.group(1)
     compact_body = re.sub(r"\s+", "", body)
     try:
         canonical_body = base64.b64encode(base64.b64decode(compact_body, validate=True)).decode("ascii")
