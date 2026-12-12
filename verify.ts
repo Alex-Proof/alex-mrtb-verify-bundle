@@ -881,7 +881,7 @@ export function verifyVerifierBindingManifestV1(
     if (!trustedApprovalPublicKey) return { ok: false, reason: "missing_approval_trust_anchor" };
     const { signature: approvalSignature, public_key: approvalPublicKey, signer_key_id, ...approvalPayload } = bundle.approval_attestation;
     const normalizedTrustedApprovalPublicKey = normalizePem(trustedApprovalPublicKey);
-    if (normalizePem(approvalPublicKey) !== normalizedTrustedApprovalPublicKey || signer_key_id !== evidenceSignerKeyId(normalizedTrustedApprovalPublicKey)) {
+    if (!sameKeyMaterial(approvalPublicKey, trustedApprovalPublicKey) || signer_key_id !== evidenceSignerKeyId(normalizedTrustedApprovalPublicKey)) {
       return { ok: false, reason: "untrusted_approval_signer" };
     }
     if (!verify(null, Buffer.from(JSON.stringify(approvalPayload)), approvalPublicKey, Buffer.from(approvalSignature, "base64"))) {
@@ -2455,6 +2455,24 @@ function normalizePem(pem: string): string {
   return `-----BEGIN ${label}-----\n${compactBody}\n-----END ${label}-----\n`;
 }
 
+// 12.12.2026 (A-078-Nachtrag 4, PR #60, Parity zu alex-core's verify.ts A-052/A-075): DER-Byte-
+// Vergleich statt rohem PEM-Text-Vergleich -- ein label-umgepacktes, aber identisches public_key
+// scheiterte sonst faelschlich an untrusted_approval_signer.
+const _PEM_BODY = /^-----BEGIN [A-Z0-9 ]+-----([\s\S]*?)-----END [A-Z0-9 ]+-----/;
+function pemKeyBody(pem: string): string {
+  const match = _PEM_BODY.exec(pem.trim());
+  return (match ? match[1] : pem).replace(/\s+/g, "");
+}
+function isStrictBase64(value: string): boolean {
+  return /^[A-Za-z0-9+/]*={0,2}$/.test(value) && value.length % 4 === 0;
+}
+function sameKeyMaterial(a: string, b: string): boolean {
+  const bodyA = pemKeyBody(a);
+  const bodyB = pemKeyBody(b);
+  if (!isStrictBase64(bodyA) || !isStrictBase64(bodyB)) return false;
+  return Buffer.from(bodyA, "base64").equals(Buffer.from(bodyB, "base64"));
+}
+
 function riskRank(riskClass: string | null | undefined): number {
   const match = /^R([0-4])$/.exec(riskClass ?? "");
   return match ? Number(match[1]) : 4;
@@ -3303,7 +3321,7 @@ async function checkPreCutoffGrandfatheredAllowlist(contentHash: string): Promis
   if (!trustedApprovalPublicKey) return { ok: false, reason: "grandfathered_allowlist_missing_approval_trust_anchor" };
   const { signature: approvalSignature, public_key: approvalPublicKey, signer_key_id, ...approvalPayload } = attestation;
   const normalizedTrustedApprovalPublicKey = normalizePem(trustedApprovalPublicKey);
-  if (normalizePem(approvalPublicKey) !== normalizedTrustedApprovalPublicKey || signer_key_id !== evidenceSignerKeyId(normalizedTrustedApprovalPublicKey)) {
+  if (!sameKeyMaterial(approvalPublicKey, trustedApprovalPublicKey) || signer_key_id !== evidenceSignerKeyId(normalizedTrustedApprovalPublicKey)) {
     return { ok: false, reason: "grandfathered_allowlist_untrusted_approval_signer" };
   }
   if (approvalPayload.allowlist_sha256 !== sha256(JSON.stringify(allowlistWithoutApproval))) {
