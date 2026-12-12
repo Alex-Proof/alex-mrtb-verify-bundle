@@ -1190,8 +1190,11 @@ def verify(bundle: dict[str, Any], trusted_key: str | None = None, approval_key:
     if shutil.which("openssl") is None:
         return False, "openssl_unavailable"
     embedded = bundle.get("public_key")
-    # 27.11.2026 (Robustheits-Fund, siehe normalize_pem() oben): alle PEM-Vergleiche unten laufen
-    # gegen die normalisierte Form, embedded selbst bleibt fuer die Signaturpruefung unveraendert.
+    # 27.11.2026 (A-043, Robustheits-Fund, siehe normalize_pem() oben): embedded selbst bleibt fuer
+    # die Signaturpruefung unveraendert. 12.12.2026 (A-078-Nachtrag 2, Parity zu verifyBundleObject()
+    # in verify.ts): der Identitaetsvergleich gegen trusted_key laeuft per same_key_material()
+    # (DER-Bytes) statt normalize_pem() (Text) -- normalized_trusted_key bleibt nur noch fuer den
+    # key_id()-Aufruf stehen.
     normalized_trusted_key = normalize_pem(trusted_key) if trusted_key is not None else None
     # 27.11.2026 (A-043, externer Pruefer -- echter Fund, Parity zu verifyBundleObject() in
     # verify.ts): classification muss VOR jeder schema-spezifischen Pinning-Pruefung feststehen,
@@ -1321,11 +1324,20 @@ def verify(bundle: dict[str, Any], trusted_key: str | None = None, approval_key:
             return False, "missing_approval_attestation"
         if not approval_key:
             return False, "missing_approval_trust_anchor"
-        normalized_approval_key = normalize_pem(approval_key)
+        # 12.12.2026 (A-078-Nachtrag 2, Parity zu verifyBundleObject() in verify.ts): DER-Byte-
+        # Vergleich statt PEM-Text, s. Kommentar bei embedded_matches_trusted oben.
         attestation_public_key = attestation.get("public_key")
         # 09.12.2026 (A-075/A-078-Nachtrag, externer Kritiker): DER-Byte-Vergleich statt PEM-Text/
         # Hash-Text-Vergleich, s. Kommentar bei same_key_material()/_canonical_key_body_for_hash() oben.
-        if not isinstance(attestation_public_key, str) or not same_key_material(attestation_public_key, normalized_approval_key) or attestation.get("signer_key_id") != key_id(normalized_approval_key):
+        # 16.12.2026 (A-078-Rebase-Konfliktaufloesung, Fund): HEAD-Seite referenzierte hier ein in
+        # diesem Funktions-Scope nicht definiertes normalized_approval_key (nur in einer anderen
+        # Funktion weiter unten vorhanden) -- waere ein NameError zur Laufzeit gewesen. Nimmt
+        # stattdessen approval_key direkt (same_key_material normalisiert intern ohnehin selbst).
+        if (
+            not isinstance(attestation_public_key, str)
+            or not same_key_material(attestation_public_key, approval_key)
+            or attestation.get("signer_key_id") != key_id(normalize_pem(approval_key))
+        ):
             return False, "untrusted_approval_signer"
         approval_payload = {key: value for key, value in attestation.items() if key not in ("signature", "public_key", "signer_key_id")}
         if not openssl_verify(approval_key, compact(approval_payload), str(attestation.get("signature", ""))):

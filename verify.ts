@@ -2517,13 +2517,30 @@ function normalizePem(pem: string): string {
 // denselben Schluessel dekodieren -- ein so umkodierter, aber DER-byte-identischer Trust-Anchor-Key
 // wurde von jedem reinen Textvergleich (public_key !== trustedPublicKey bzw.
 // normalizePem(a) !== normalizePem(b)) faelschlich als untrusted_* abgelehnt. pemKeyBody()/
-// sameKeyMaterial() dekodieren stattdessen zu Bytes und vergleichen DIE.
+// sameKeyMaterial() dekodieren stattdessen zu Bytes und vergleichen DIE (isStrictBase64() oben,
+// bereits definiert bei canonicalKeyBodyForHash()).
+
+// 05.12.2026 (A-052-Nachtrag, externer Kritiker -- echter Fund, Parity zu alex-core's verify.ts):
+// normalizePem() haelt das PEM-Label (BEGIN/END-Zeile) als Teil des Vergleichswerts. Derselbe
+// Base64-Koerper (identische DER-Bytes), nur unter einem anderen Label neu verpackt, matchte deshalb
+// NICHT. pemKeyBody() extrahiert deshalb nur noch den Base64-Koerper, unabhaengig vom Label.
 function pemKeyBody(pem: string): string {
   const match = /^-----BEGIN [A-Z0-9 ]+-----([\s\S]*?)-----END [A-Z0-9 ]+-----/.exec(pem.trim());
   const body = match ? match[1] : pem;
   return body.replace(/\s+/g, "");
 }
 
+// 06.12.2026 (A-052/A-043-Nachtrag, externer Kritiker -- echter Fund, Parity zu alex-core's
+// verify.ts): pemKeyBody() allein vergleicht noch den Base64-TEXT, nicht die dekodierten DER-Bytes.
+// Die letzten 1-2 Base64-Zeichen vor dem Padding tragen ungenutzte Bits, die laut Spec 0 sein
+// muessen, von Decodern aber ignoriert werden -- zwei Base64-Strings koennen sich allein in diesen
+// Bits unterscheiden und trotzdem denselben Schluessel dekodieren.
+//
+// Bewusst NICHT per crypto.createPublicKey(pem).export(...): OpenSSLs PEM-Dekodierung waehlt den
+// Parser nach dem Label, nicht nach dem tatsaechlichen DER-Inhalt -- ein Label-Bypass waere sonst
+// durch einen Parse-Fehler (sameKeyMaterial faellt in den catch-Zweig, false) UNENTDECKT
+// zurueckgekehrt, nur eine Ebene tiefer. Stattdessen wird der Base64-Koerper (label-unabhaengig, wie
+// pemKeyBody() ihn liefert) direkt zu Bytes dekodiert und byteweise verglichen.
 function sameKeyMaterial(pemA: string, pemB: string): boolean {
   try {
     const bodyA = pemKeyBody(pemA);
