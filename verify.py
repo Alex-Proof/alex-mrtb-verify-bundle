@@ -119,6 +119,36 @@ def normalize_pem(pem: str) -> str:
     return f"-----BEGIN {label}-----\n{compact_body}\n-----END {label}-----\n"
 
 
+# 05.12.2026 (A-052-Nachtrag, externer Kritiker -- echter Fund, Parity zu alex-core's _verifier.py):
+# normalize_pem() haelt das PEM-Label (BEGIN/END-Zeile) als Teil des Vergleichswerts. Derselbe
+# Base64-Koerper (identische DER-Bytes), nur unter einem anderen Label neu verpackt, matchte deshalb
+# NICHT. pem_key_body() vergleicht deshalb nur noch den kompaktierten Base64-Koerper.
+_PEM_BODY = re.compile(r"-----BEGIN [A-Z0-9 ]+-----(.*?)-----END [A-Z0-9 ]+-----", re.S)
+
+
+def pem_key_body(pem: str) -> str:
+    match = _PEM_BODY.match(pem.strip())
+    body = match.group(1) if match else pem
+    return re.sub(r"\s+", "", body)
+
+
+# 07.12.2026 (A-052/A-043-Nachtrag, externer Kritiker -- echter Fund, Parity zu alex-core's
+# _verifier.py): pem_key_body() allein vergleicht noch den Base64-TEXT, nicht die dekodierten
+# DER-Bytes. Die letzten 1-2 Base64-Zeichen vor dem Padding tragen ungenutzte Bits, die laut Spec 0
+# sein muessen, von Decodern aber ignoriert werden -- zwei Base64-Strings koennen sich allein in
+# diesen Bits unterscheiden und trotzdem denselben Schluessel dekodieren. Bewusst NICHT per
+# cryptography-Parser (Label-abhaengig) -- der Base64-Koerper wird direkt zu Bytes dekodiert und
+# byteweise verglichen, deckt Label- und Padding-Bit-Bypass gleichzeitig ab. validate=True wirft bei
+# ungueltigen Zeichen/Padding statt stillschweigend zu ignorieren.
+def same_key_material(pem_a: str, pem_b: str) -> bool:
+    try:
+        der_a = base64.b64decode(pem_key_body(pem_a), validate=True)
+        der_b = base64.b64decode(pem_key_body(pem_b), validate=True)
+        return len(der_a) > 0 and der_a == der_b
+    except Exception:
+        return False
+
+
 # 06.11.2026 (externe Kritik): verify.ts prueft bundle.approval_attestation_required nur per JS-
 # Truthy ("if (bundle.approval_attestation_required)"), nicht per strikter Gleichheit zu true. Ein
 # gefaelschtes Bundle mit approval_attestation_required: 1 (statt true) wurde von TS weiterhin als
@@ -1369,7 +1399,10 @@ def verify_agent_passport_card_v1(artifact: dict[str, Any], trusted_key: str) ->
     == canonicalEvidenceJson fuer JSON-geparste Daten (kein undefined) -> canonical_evidence_bytes."""
     if artifact.get("schema_version") != "agent-passport-card@1.0":
         return False, "unsupported_schema_version"
-    if artifact.get("public_key") != trusted_key or artifact.get("signer_key_id") != key_id(trusted_key):
+    # 12.12.2026 (A-078-Nachtrag 3, Parity zu verifyAgentPassportCardV1() in verify.ts A-075):
+    # DER-Byte-Vergleich statt reinem Text-Vergleich.
+    public_key = artifact.get("public_key")
+    if not isinstance(public_key, str) or not same_key_material(public_key, trusted_key) or artifact.get("signer_key_id") != key_id(normalize_pem(trusted_key)):
         return False, "untrusted_signer"
     passport = artifact.get("passport") if isinstance(artifact.get("passport"), dict) else {}
     identity = sha256_bytes(canonical_evidence_bytes({
@@ -1411,7 +1444,10 @@ def verify_agent_passport_history_v1(bundle: dict[str, Any], trusted_key: str) -
     Eintrag, Sequenz 0 = Genesis, luecken-/sprungfrei) + Export-Signatur ueber die gesamte Kette."""
     if bundle.get("schema_version") != "agent-passport-history@1.0":
         return False, "unsupported_schema_version"
-    if bundle.get("public_key") != trusted_key:
+    # 12.12.2026 (A-078-Nachtrag 3, Parity zu verifyAgentPassportHistoryV1() in verify.ts A-075):
+    # DER-Byte-Vergleich statt reinem Text-Vergleich.
+    public_key = bundle.get("public_key")
+    if not isinstance(public_key, str) or not same_key_material(public_key, trusted_key):
         return False, "untrusted_signer"
     expected_prev = PASSPORT_HISTORY_GENESIS_HASH
     entries = bundle.get("entries") if isinstance(bundle.get("entries"), list) else []
@@ -1438,7 +1474,10 @@ def verify_challenge_response_artifact_v1(artifact: dict[str, Any], trusted_key:
     ueber die gesamte Nutzlast (ohne signer_key_id/public_key/signature)."""
     if artifact.get("schema_version") != "challenge-response@1.0":
         return False, "unsupported_schema_version"
-    if artifact.get("public_key") != trusted_key or artifact.get("signer_key_id") != key_id(trusted_key):
+    # 12.12.2026 (A-078-Nachtrag 3, Parity zu verifyChallengeResponseArtifactV1() in verify.ts
+    # A-075): DER-Byte-Vergleich statt reinem Text-Vergleich.
+    public_key = artifact.get("public_key")
+    if not isinstance(public_key, str) or not same_key_material(public_key, trusted_key) or artifact.get("signer_key_id") != key_id(normalize_pem(trusted_key)):
         return False, "untrusted_signer"
     superseding = artifact.get("superseding_receipt", _MISSING)
     has_superseding = superseding is not None  # JS `!== null`: undefined(absent)->True, null->False
@@ -1531,7 +1570,10 @@ def verify_php_exposure_evidence_artifact_v1(artifact: dict[str, Any], trusted_k
     Hash-Selbstkonsistenz -> assessment-Neuberechnung aus raw_evidence -> zuletzt Ed25519-Signatur."""
     if artifact.get("schema_version") != "php-exposure-evidence@1.0":
         return False, "unsupported_schema_version"
-    if artifact.get("public_key") != trusted_key or artifact.get("signer_key_id") != key_id(trusted_key):
+    # 12.12.2026 (A-078-Nachtrag 3, Parity zu verifyPhpExposureEvidenceArtifactV1() in verify.ts
+    # A-075): DER-Byte-Vergleich statt reinem Text-Vergleich.
+    public_key = artifact.get("public_key")
+    if not isinstance(public_key, str) or not same_key_material(public_key, trusted_key) or artifact.get("signer_key_id") != key_id(normalize_pem(trusted_key)):
         return False, "untrusted_signer"
     raw = artifact.get("raw_evidence") if isinstance(artifact.get("raw_evidence"), dict) else {}
     note = raw.get("distro_changelog_note")
