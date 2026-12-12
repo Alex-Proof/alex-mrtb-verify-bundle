@@ -2599,17 +2599,68 @@ function claimLadderRank(ladder: EvidenceBundle["claim_ladder"]): number { retur
 const KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM =
   "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEATqY8KmBhobaGG59HQXIYWa29WKcaedX+5sjgxsgXu4M=\n-----END PUBLIC KEY-----\n";
 
+// 05.12.2026 (A-043-Nachtrag 4, externer Kritiker -- echter Fund): normalizePem() haelt das PEM-
+// Label (BEGIN/END-Zeile) als Teil des Vergleichswerts. Derselbe Base64-Koerper (identische DER-
+// Bytes), nur unter einem anderen Label neu verpackt (z.B. "RSA PUBLIC KEY" statt "PUBLIC KEY"),
+// matchte deshalb NICHT gegen KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM -- die Hart-Ablehnung liess
+// sich allein durch Umlabeln umgehen, obwohl der gepinnte Schluessel bytegleich der bekannte
+// example_evidence-Key war. Schluessel-Identitaet haengt an den DER-Bytes, nicht am PEM-Text/Label
+// -- pemKeyBody() vergleicht deshalb nur noch den kompaktierten Base64-Koerper.
+function pemKeyBody(pem: string): string {
+  const match = /^-----BEGIN [A-Z0-9 ]+-----([\s\S]*?)-----END [A-Z0-9 ]+-----/.exec(pem.trim());
+  const body = match ? match[1] : pem;
+  return body.replace(/\s+/g, "");
+}
+
+// 06.12.2026 (A-052/A-043-Nachtrag, externer Kritiker -- echter Fund, Parity zu alex-core): pemKeyBody()
+// allein vergleicht noch den Base64-TEXT, nicht die dekodierten DER-Bytes. Die letzten 1-2 Base64-
+// Zeichen vor dem Padding tragen ungenutzte Bits, die laut Spec 0 sein muessen, von Decodern aber
+// ignoriert werden -- zwei Base64-Strings koennen sich allein in diesen Bits unterscheiden und
+// trotzdem denselben Schluessel dekodieren. Eine so umkodierte Variante des example_evidence-Keys
+// umgeht sowohl refuseIfExampleEvidenceKeyPinnedAsTrustAnchor() als auch die classification-
+// Herleitung unten, wenn nur der Text verglichen wird. Bewusst NICHT per crypto.createPublicKey(pem)
+// (Label-abhaengiger Parser, siehe alex-core-Kommentar) -- stattdessen der Base64-Koerper
+// (label-unabhaengig, wie pemKeyBody() ihn liefert) direkt zu Bytes dekodiert und byteweise
+// verglichen, deckt Label- und Padding-Bit-Bypass gleichzeitig ab.
+//
+// 11.12.2026 (externer Kritiker -- echter Fund, Parity zu alex-core): Buffer.from(str, "base64")
+// wirft nie -- ein Stoerzeichen im Koerper (z.B. ein eingestreutes "*") wird beim Decode
+// stillschweigend ignoriert, das Ergebnis ist bytegleich zum unveraenderten Koerper. Ein echter
+// PEM-Parser (OpenSSL/Node crypto.createPublicKey) laedt dasselbe PEM dagegen gar nicht.
+// isStrictBase64() erzwingt denselben Massstab (Alphabet + Laenge/Padding-Form) vor dem Decode.
+function isStrictBase64(value: string): boolean {
+  return /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value);
+}
+
+function sameKeyMaterial(pemA: string, pemB: string): boolean {
+  try {
+    const bodyA = pemKeyBody(pemA);
+    const bodyB = pemKeyBody(pemB);
+    if (!isStrictBase64(bodyA) || !isStrictBase64(bodyB)) return false;
+    const derA = Buffer.from(bodyA, "base64");
+    const derB = Buffer.from(bodyB, "base64");
+    return derA.length > 0 && derA.equals(derB);
+  } catch {
+    return false;
+  }
+}
+
 /** Der example_evidence-Key darf NIE als Haupt-Trust-Anchor (trustedPublicKey) gepinnt werden --
  *  wer das tut, hat sich offensichtlich geirrt (der Key signiert per Definition niemals echte
  *  Evidence). Laeuft VOR jeder Bundle-Pruefung, unabhaengig vom Bundle-Inhalt. */
-// 29.11.2026 (A-043-Nachtrag 2, externer Kritiker -- echter Fund, Parity zu verify.py): byte-exakter
-// Vergleich liess sich durch einen simplen Trailing-Newline-Unterschied in der trustedPublicKey-Datei
-// umgehen (gleicher Schluessel, ein Byte mehr/weniger) -- dieser Check griff dann nicht, der Aufruf
-// fiel durch auf exit 8 statt exit 9. .trim() auf beiden Seiten, weil der PEM-Inhalt selbst nie
-// fuehrendes/folgendes Whitespace enthaelt -- nur Dateiartefakte werden dadurch ignoriert.
+// 04.12.2026 (A-043-Nachtrag 3, externer Kritiker -- echter Fund, Parity zu verify.py): der
+// .trim()-Vergleich aus dem vorigen Fix (29.11., Trailing-Newline) deckte nur Dateiartefakte ab,
+// nicht einen anders zeilenumbrochenen Base64-Koerper (z.B. 48 statt 60 Spalten) -- derselbe Key
+// matchte dann wieder nicht, Fallback auf exit 8 statt exit 9. normalizePem() existiert in dieser
+// Datei bereits fuer genau diesen Fall und wird an anderen Vergleichsstellen schon genutzt -- hier
+// bisher nicht. Ersetzt .trim() durch normalizePem() auf beiden Seiten; deckt Trailing-Newline
+// weiterhin ab (Normalform hat exakt einen trailing newline) UND jede Zeilenumbruch-Breite.
+// 06.12.2026 (siehe sameKeyMaterial()-Kommentar oben, Parity zu alex-core): DER-Vergleich statt
+// Text-Vergleich -- eine per Padding-Bits umkodierte Variante des example_evidence-Keys umging
+// sonst diese Haert-Ablehnung trotz identischem DER.
 function refuseIfExampleEvidenceKeyPinnedAsTrustAnchor(trustedPublicKey: string | undefined): boolean {
   if (trustedPublicKey === undefined) return false;
-  if (trustedPublicKey.trim() !== KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM.trim()) return false;
+  if (!sameKeyMaterial(trustedPublicKey, KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM)) return false;
   console.error("refusing: the pinned trust anchor is the published example_evidence key (purpose=example_evidence in the trust anchor registry) -- it never signs real evidence and cannot serve as a trust anchor.");
   process.exitCode = 9;
   return true;
@@ -2637,11 +2688,6 @@ export function verifyBundleObject(bundleIn: EvidenceBundle, trustedPublicKey?: 
   // (verify() unten) unveraendert -- der ist immer bundle-intern aus JSON, also immer "\n".
   const normalizedPublicKey = normalizePem(public_key);
   const normalizedTrustedPublicKey = trustedPublicKey !== undefined ? normalizePem(trustedPublicKey) : undefined;
-  // 28.11.2026: der hartcodierte Konstanten-Key gilt IMMER zusaetzlich zu einem per Parameter
-  // uebergebenen (Live-Cross-Check-)Wert -- kein Flag/Netzwerk mehr noetig, siehe
-  // KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM-Kommentar oben.
-  const normalizedKnownExampleEvidencePublicKey = normalizePem(KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM);
-  const normalizedExampleEvidencePublicKey = exampleEvidencePublicKey !== undefined ? normalizePem(exampleEvidencePublicKey) : undefined;
 
   // 27.11.2026 (A-043, externer Pruefer -- echter Fund, Parity zu alex-core): classification muss
   // VOR jeder schema-spezifischen Pinning-Pruefung feststehen, nicht nur im Legacy-Zweig unten --
@@ -2649,9 +2695,13 @@ export function verifyBundleObject(bundleIn: EvidenceBundle, trustedPublicKey?: 
   // example_evidence-Key signiertes V2-Bundle lief bei Mismatch mit trustedPublicKey hart auf
   // untrusted_signer. Deckt zusaetzlich ab, dass der Aufrufer den example_evidence-Anchor
   // irrtuemlich selbst als trustedPublicKey uebergibt (matcht hier unconditional).
+  // 06.12.2026 (siehe sameKeyMaterial()-Kommentar oben, Parity zu alex-core): DER-Vergleich statt
+  // Text-Vergleich -- eine per Padding-Bits umkodierte Variante des example_evidence-Keys umging
+  // sowohl refuseIfExampleEvidenceKeyPinnedAsTrustAnchor() als auch diese Klassifikation, wenn nur
+  // normalizePem() (Text) verglichen wurde. Kein normalizePem()-Zwischenwert mehr noetig.
   const classification: "example_evidence_only" | undefined =
-    normalizedPublicKey === normalizedKnownExampleEvidencePublicKey
-    || (normalizedExampleEvidencePublicKey !== undefined && normalizedPublicKey === normalizedExampleEvidencePublicKey)
+    sameKeyMaterial(public_key, KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM)
+    || (exampleEvidencePublicKey !== undefined && sameKeyMaterial(public_key, exampleEvidencePublicKey))
       ? "example_evidence_only" : undefined;
 
   // Fail-closed: siehe Kommentar bei DEVTASK_V2_SCHEMA_VERSIONS oben.
@@ -3322,12 +3372,21 @@ async function checkPreCutoffGrandfatheredAllowlist(contentHash: string): Promis
 // choose, see verifyRfc3161Binding()) -- if absent (still the majority of bundles today), a time
 // comparison stays impossible and the check does NOT additionally fail (honestly "unprovable", no
 // new behavior for existing bundles without a timestamp).
+// 07.12.2026 (externer Kritiker -- echter Fund, Parity zu alex-core, Folgefund zu
+// sameKeyMaterial()/pemKeyBody() oben): key_id ist sha256(PEM-TEXT) (evidenceSignerKeyId()) --
+// derselbe Schluessel in vier Text-Encodings (as-is, 48-Spalten-Rewrap, CRLF, Padding-Bit-neutral
+// umkodiert) ergibt vier verschiedene key_id-Strings bei identischem DER. Der Record-Lookup
+// verglich bisher genau diese Strings (r.key_id === consensus.agreed_key_id) -- ein Revocation-
+// Record, dessen public_key_pem in einem ANDEREN Encoding vorliegt als das vom Konsens gemeldete
+// agreed_public_key_pem, matchte nicht und der widerrufene Schluessel galt faelschlich als nicht
+// widerrufen. Vergleich jetzt per sameKeyMaterial() (DER-Bytes) ueber die PEMs selbst statt ueber
+// die Text-Hash-IDs.
 export async function checkSignerNotRevokedAfterEvidenceTime(
   consensus: TrustAnchorConsensus,
   evidenceTimeIso: string | null,
 ): Promise<{ ok: boolean; reason?: string }> {
-  if (!consensus.agreed_key_id) return { ok: true };
-  const record = consensus.revocations.find((r) => r.key_id === consensus.agreed_key_id);
+  if (!consensus.agreed_key_id || !consensus.agreed_public_key_pem) return { ok: true };
+  const record = consensus.revocations.find((r) => sameKeyMaterial(r.public_key_pem, consensus.agreed_public_key_pem!));
   if (!record) return { ok: true };
   if (record.rekor_tlog_entry) {
     const staple = await verifyRekorStapling(record);
