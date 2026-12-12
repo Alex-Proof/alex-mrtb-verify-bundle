@@ -119,6 +119,27 @@ def normalize_pem(pem: str) -> str:
     return f"-----BEGIN {label}-----\n{compact_body}\n-----END {label}-----\n"
 
 
+# 12.12.2026 (A-078-Nachtrag 4, PR #60, Parity zu alex-core's _verifier.py A-052/A-075): DER-Byte-
+# Vergleich statt rohem PEM-Text-Vergleich -- ein label-umgepacktes, aber identisches public_key
+# scheiterte sonst faelschlich an untrusted_approval_signer.
+_PEM_BODY = re.compile(r"-----BEGIN [A-Z0-9 ]+-----(.*?)-----END [A-Z0-9 ]+-----", re.S)
+
+
+def pem_key_body(pem: str) -> str:
+    match = _PEM_BODY.match(pem.strip())
+    body = match.group(1) if match else pem
+    return re.sub(r"\s+", "", body)
+
+
+def same_key_material(pem_a: str, pem_b: str) -> bool:
+    try:
+        der_a = base64.b64decode(pem_key_body(pem_a), validate=True)
+        der_b = base64.b64decode(pem_key_body(pem_b), validate=True)
+        return len(der_a) > 0 and der_a == der_b
+    except Exception:
+        return False
+
+
 # 06.11.2026 (externe Kritik): verify.ts prueft bundle.approval_attestation_required nur per JS-
 # Truthy ("if (bundle.approval_attestation_required)"), nicht per strikter Gleichheit zu true. Ein
 # gefaelschtes Bundle mit approval_attestation_required: 1 (statt true) wurde von TS weiterhin als
@@ -1715,8 +1736,11 @@ def verify_verifier_binding_manifest_v1(manifest: dict[str, Any], bundle: dict[s
             return False, "missing_approval_trust_anchor"
         normalized_approval_key = normalize_pem(approval_key)
         attestation_public_key = attestation.get("public_key")
-        normalized_attestation_public_key = normalize_pem(attestation_public_key) if isinstance(attestation_public_key, str) else attestation_public_key
-        if normalized_attestation_public_key != normalized_approval_key or attestation.get("signer_key_id") != key_id(normalized_approval_key):
+        if (
+            not isinstance(attestation_public_key, str)
+            or not same_key_material(attestation_public_key, approval_key)
+            or attestation.get("signer_key_id") != key_id(normalized_approval_key)
+        ):
             return False, "untrusted_approval_signer"
         approval_payload = {key: value for key, value in attestation.items() if key not in ("signature", "public_key", "signer_key_id")}
         if not openssl_verify(approval_key, compact(approval_payload), str(attestation.get("signature", ""))):
