@@ -119,6 +119,36 @@ def normalize_pem(pem: str) -> str:
     return f"-----BEGIN {label}-----\n{compact_body}\n-----END {label}-----\n"
 
 
+# 05.12.2026 (A-052-Nachtrag, externer Kritiker -- echter Fund, Parity zu alex-core's _verifier.py):
+# normalize_pem() haelt das PEM-Label (BEGIN/END-Zeile) als Teil des Vergleichswerts. Derselbe
+# Base64-Koerper (identische DER-Bytes), nur unter einem anderen Label neu verpackt, matchte deshalb
+# NICHT. pem_key_body() vergleicht deshalb nur noch den kompaktierten Base64-Koerper.
+_PEM_BODY = re.compile(r"-----BEGIN [A-Z0-9 ]+-----(.*?)-----END [A-Z0-9 ]+-----", re.S)
+
+
+def pem_key_body(pem: str) -> str:
+    match = _PEM_BODY.match(pem.strip())
+    body = match.group(1) if match else pem
+    return re.sub(r"\s+", "", body)
+
+
+# 07.12.2026 (A-052/A-043-Nachtrag, externer Kritiker -- echter Fund, Parity zu alex-core's
+# _verifier.py): pem_key_body() allein vergleicht noch den Base64-TEXT, nicht die dekodierten
+# DER-Bytes. Die letzten 1-2 Base64-Zeichen vor dem Padding tragen ungenutzte Bits, die laut Spec 0
+# sein muessen, von Decodern aber ignoriert werden -- zwei Base64-Strings koennen sich allein in
+# diesen Bits unterscheiden und trotzdem denselben Schluessel dekodieren. Bewusst NICHT per
+# cryptography-Parser (Label-abhaengig) -- der Base64-Koerper wird direkt zu Bytes dekodiert und
+# byteweise verglichen, deckt Label- und Padding-Bit-Bypass gleichzeitig ab. validate=True wirft bei
+# ungueltigen Zeichen/Padding statt stillschweigend zu ignorieren.
+def same_key_material(pem_a: str, pem_b: str) -> bool:
+    try:
+        der_a = base64.b64decode(pem_key_body(pem_a), validate=True)
+        der_b = base64.b64decode(pem_key_body(pem_b), validate=True)
+        return len(der_a) > 0 and der_a == der_b
+    except Exception:
+        return False
+
+
 # 06.11.2026 (externe Kritik): verify.ts prueft bundle.approval_attestation_required nur per JS-
 # Truthy ("if (bundle.approval_attestation_required)"), nicht per strikter Gleichheit zu true. Ein
 # gefaelschtes Bundle mit approval_attestation_required: 1 (statt true) wurde von TS weiterhin als
@@ -1133,11 +1163,15 @@ def verify(bundle: dict[str, Any], trusted_key: str | None = None, approval_key:
     if shutil.which("openssl") is None:
         return False, "openssl_unavailable"
     embedded = bundle.get("public_key")
-    # 27.11.2026 (Robustheits-Fund, siehe normalize_pem() oben): alle PEM-Vergleiche unten laufen
-    # gegen die normalisierte Form, embedded selbst bleibt fuer die Signaturpruefung unveraendert.
-    normalized_embedded = normalize_pem(embedded) if isinstance(embedded, str) else embedded
+    # 27.11.2026 (A-043, Robustheits-Fund, siehe normalize_pem() oben): embedded selbst bleibt fuer
+    # die Signaturpruefung unveraendert. 12.12.2026 (A-078-Nachtrag 2, Parity zu verifyBundleObject()
+    # in verify.ts): der Identitaetsvergleich gegen trusted_key laeuft jetzt per same_key_material()
+    # (DER-Bytes) statt normalize_pem() (Text) -- normalized_trusted_key bleibt nur noch fuer den
+    # key_id()-Aufruf stehen.
     normalized_trusted_key = normalize_pem(trusted_key) if trusted_key is not None else None
-    normalized_example_evidence_key = normalize_pem(example_evidence_key) if example_evidence_key is not None else None
+    embedded_matches_trusted = (
+        trusted_key is not None and isinstance(embedded, str) and same_key_material(embedded, trusted_key)
+    )
     # 27.11.2026 (A-043, externer Pruefer -- echter Fund, Parity zu verifyBundleObject() in
     # verify.ts): classification muss VOR jeder schema-spezifischen Pinning-Pruefung feststehen,
     # nicht nur im Legacy-elif unten -- der is_v2-Zweig hatte vorher GAR KEINEN Klassifikations-
@@ -1147,15 +1181,16 @@ def verify(bundle: dict[str, Any], trusted_key: str | None = None, approval_key:
     # 28.11.2026: der hartcodierte Konstanten-Key gilt IMMER zusaetzlich zum optionalen
     # --example-evidence-key-Flag -- kein Flag mehr noetig, siehe
     # KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM-Kommentar oben.
-    if normalized_embedded == normalize_pem(KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM) or (
-        normalized_example_evidence_key is not None and normalized_embedded == normalized_example_evidence_key
+    if isinstance(embedded, str) and (
+        same_key_material(embedded, KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM)
+        or (example_evidence_key is not None and same_key_material(embedded, example_evidence_key))
     ):
         classification = "example_evidence_only"
     if is_v2:
-        if normalized_embedded != normalized_trusted_key or bundle.get("signer_key_id") != key_id(normalized_trusted_key):
+        if trusted_key is None or not embedded_matches_trusted or bundle.get("signer_key_id") != key_id(normalized_trusted_key):
             if classification is None:
                 return False, "untrusted_signer"
-    elif trusted_key is not None and normalized_embedded != normalized_trusted_key and classification is None:
+    elif trusted_key is not None and not embedded_matches_trusted and classification is None:
         # 06.11.2026 (Issue #9, Parity zu verifyBundleObject(), identisches Muster wie der
         # Issue-#2/#3-Fix): Legacy-Signaturpfad -- nur gepinnt, wenn trusted_key ueberhaupt
         # uebergeben wurde. Ein Aufruf OHNE trusted_key (None) bleibt unveraendert.
@@ -1263,10 +1298,14 @@ def verify(bundle: dict[str, Any], trusted_key: str | None = None, approval_key:
             return False, "missing_approval_attestation"
         if not approval_key:
             return False, "missing_approval_trust_anchor"
-        normalized_approval_key = normalize_pem(approval_key)
+        # 12.12.2026 (A-078-Nachtrag 2, Parity zu verifyBundleObject() in verify.ts): DER-Byte-
+        # Vergleich statt PEM-Text, s. Kommentar bei embedded_matches_trusted oben.
         attestation_public_key = attestation.get("public_key")
-        normalized_attestation_public_key = normalize_pem(attestation_public_key) if isinstance(attestation_public_key, str) else attestation_public_key
-        if normalized_attestation_public_key != normalized_approval_key or attestation.get("signer_key_id") != key_id(normalized_approval_key):
+        if (
+            not isinstance(attestation_public_key, str)
+            or not same_key_material(attestation_public_key, approval_key)
+            or attestation.get("signer_key_id") != key_id(normalize_pem(approval_key))
+        ):
             return False, "untrusted_approval_signer"
         approval_payload = {key: value for key, value in attestation.items() if key not in ("signature", "public_key", "signer_key_id")}
         if not openssl_verify(approval_key, compact(approval_payload), str(attestation.get("signature", ""))):
