@@ -951,7 +951,9 @@ function recomputePassportHistoryEntryHash(entry: AgentPassportHistoryEntryV1): 
  *  Export-Signatur ueber die gesamte Kette gegen trustedPublicKey. */
 export function verifyAgentPassportHistoryV1(bundle: AgentPassportHistoryExportV1, trustedPublicKey: string): { ok: boolean; reason?: string } {
   if (bundle.schema_version !== "agent-passport-history@1.0") return { ok: false, reason: "unsupported_schema_version" };
-  if (bundle.public_key !== trustedPublicKey) return { ok: false, reason: "untrusted_signer" };
+  // 12.12.2026 (A-078-Nachtrag 3, Parity zu alex-core's verify.ts A-075): DER-Byte-Vergleich statt
+  // rohem PEM-Text-Vergleich.
+  if (!sameKeyMaterial(bundle.public_key, trustedPublicKey)) return { ok: false, reason: "untrusted_signer" };
 
   let expectedPrev = PASSPORT_HISTORY_GENESIS_HASH;
   for (let i = 0; i < bundle.entries.length; i++) {
@@ -987,7 +989,9 @@ export interface AgentPassportCardArtifactV1 {
 
 export function verifyAgentPassportCardV1(artifact: AgentPassportCardArtifactV1, trustedPublicKey: string): { ok: boolean; reason?: string } {
   if (artifact.schema_version !== "agent-passport-card@1.0") return { ok: false, reason: "unsupported_schema_version" };
-  if (artifact.public_key !== trustedPublicKey || artifact.signer_key_id !== evidenceSignerKeyId(trustedPublicKey)) return { ok: false, reason: "untrusted_signer" };
+  // 12.12.2026 (A-078-Nachtrag 3, Parity zu alex-core's verify.ts A-075): DER-Byte-Vergleich statt
+  // rohem PEM-Text-Vergleich.
+  if (!sameKeyMaterial(artifact.public_key, trustedPublicKey) || artifact.signer_key_id !== evidenceSignerKeyId(normalizePem(trustedPublicKey))) return { ok: false, reason: "untrusted_signer" };
   const identity = createHash("sha256").update(canonical({
     adapter_binary_hash: artifact.passport.adapter_binary_hash ?? null,
     model_version: artifact.passport.model_version,
@@ -1051,7 +1055,9 @@ export interface ChallengeResponseArtifactV1 {
  *  der signierten Nutzlast) -- kein zweiter, redundanter Hash-Check darauf noetig. */
 export function verifyChallengeResponseArtifactV1(artifact: ChallengeResponseArtifactV1, trustedPublicKey: string): { ok: boolean; reason?: string } {
   if (artifact.schema_version !== "challenge-response@1.0") return { ok: false, reason: "unsupported_schema_version" };
-  if (artifact.public_key !== trustedPublicKey || artifact.signer_key_id !== `ed25519:${sha256(trustedPublicKey)}`) {
+  // 12.12.2026 (A-078-Nachtrag 3, Parity zu alex-core's verify.ts A-075): DER-Byte-Vergleich statt
+  // rohem PEM-Text-Vergleich.
+  if (!sameKeyMaterial(artifact.public_key, trustedPublicKey) || artifact.signer_key_id !== evidenceSignerKeyId(normalizePem(trustedPublicKey))) {
     return { ok: false, reason: "untrusted_signer" };
   }
 
@@ -1231,7 +1237,9 @@ function evaluatePhpExposureVerdict(
  *  Bewertung folgt tatsaechlich aus den eingebetteten Rohdaten". */
 export function verifyPhpExposureEvidenceArtifactV1(artifact: PhpExposureEvidenceArtifactV1, trustedPublicKey: string): { ok: boolean; reason?: string } {
   if (artifact.schema_version !== "php-exposure-evidence@1.0") return { ok: false, reason: "unsupported_schema_version" };
-  if (artifact.public_key !== trustedPublicKey || artifact.signer_key_id !== `ed25519:${sha256(trustedPublicKey)}`) {
+  // 12.12.2026 (A-078-Nachtrag 3, Parity zu alex-core's verify.ts A-075): DER-Byte-Vergleich statt
+  // rohem PEM-Text-Vergleich.
+  if (!sameKeyMaterial(artifact.public_key, trustedPublicKey) || artifact.signer_key_id !== evidenceSignerKeyId(normalizePem(trustedPublicKey))) {
     return { ok: false, reason: "untrusted_signer" };
   }
 
@@ -2453,6 +2461,50 @@ function normalizePem(pem: string): string {
   const [, label, body] = match;
   const compactBody = body.replace(/\s+/g, "");
   return `-----BEGIN ${label}-----\n${compactBody}\n-----END ${label}-----\n`;
+}
+
+// 10.12.2026 (Folge, externer Kritiker -- echter Fund, Parity zu alex-core's verify.ts): Buffer.from(
+// str, "base64") wirft nie -- ein Stoerzeichen im Koerper (z.B. ein eingestreutes "*") wird beim
+// Decode stillschweigend ignoriert, das Ergebnis ist bytegleich zum unveraenderten Koerper. Ein
+// echter PEM-Parser laedt dasselbe PEM dagegen gar nicht. Live verifiziert in alex-core: Buffer.from()
+// haelt Original und Variante mit Stoerzeichen fuer gleich, crypto.createPublicKey() lehnt die
+// Variante mit "unsupported" ab.
+function isStrictBase64(value: string): boolean {
+  return /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value);
+}
+
+// 05.12.2026 (A-052-Nachtrag, externer Kritiker -- echter Fund, Parity zu alex-core's verify.ts):
+// normalizePem() haelt das PEM-Label (BEGIN/END-Zeile) als Teil des Vergleichswerts. Derselbe
+// Base64-Koerper (identische DER-Bytes), nur unter einem anderen Label neu verpackt, matchte deshalb
+// NICHT. pemKeyBody() extrahiert deshalb nur noch den Base64-Koerper, unabhaengig vom Label.
+function pemKeyBody(pem: string): string {
+  const match = /^-----BEGIN [A-Z0-9 ]+-----([\s\S]*?)-----END [A-Z0-9 ]+-----/.exec(pem.trim());
+  const body = match ? match[1] : pem;
+  return body.replace(/\s+/g, "");
+}
+
+// 06.12.2026 (A-052/A-043-Nachtrag, externer Kritiker -- echter Fund, Parity zu alex-core's
+// verify.ts): pemKeyBody() allein vergleicht noch den Base64-TEXT, nicht die dekodierten DER-Bytes.
+// Die letzten 1-2 Base64-Zeichen vor dem Padding tragen ungenutzte Bits, die laut Spec 0 sein
+// muessen, von Decodern aber ignoriert werden -- zwei Base64-Strings koennen sich allein in diesen
+// Bits unterscheiden und trotzdem denselben Schluessel dekodieren.
+//
+// Bewusst NICHT per crypto.createPublicKey(pem).export(...): OpenSSLs PEM-Dekodierung waehlt den
+// Parser nach dem Label, nicht nach dem tatsaechlichen DER-Inhalt -- ein Label-Bypass waere sonst
+// durch einen Parse-Fehler (sameKeyMaterial faellt in den catch-Zweig, false) UNENTDECKT
+// zurueckgekehrt, nur eine Ebene tiefer. Stattdessen wird der Base64-Koerper (label-unabhaengig, wie
+// pemKeyBody() ihn liefert) direkt zu Bytes dekodiert und byteweise verglichen.
+function sameKeyMaterial(pemA: string, pemB: string): boolean {
+  try {
+    const bodyA = pemKeyBody(pemA);
+    const bodyB = pemKeyBody(pemB);
+    if (!isStrictBase64(bodyA) || !isStrictBase64(bodyB)) return false;
+    const derA = Buffer.from(bodyA, "base64");
+    const derB = Buffer.from(bodyB, "base64");
+    return derA.length > 0 && derA.equals(derB);
+  } catch {
+    return false;
+  }
 }
 
 function riskRank(riskClass: string | null | undefined): number {
