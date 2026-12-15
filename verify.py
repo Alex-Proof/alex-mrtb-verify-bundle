@@ -1394,6 +1394,53 @@ def verify_epistemic_gate_binding(bundle: dict[str, Any], trusted_key: str) -> t
     return True, None
 
 
+_HEX64 = re.compile(r"^[a-f0-9]{64}$")
+
+
+# 15.12.2026 (externer Kritiker -- echter Fund): verify_validation_attestation()/
+# verify_reviewer_attestation() hatten hier keine Entsprechung, obwohl verifyValidationAttestation()/
+# verifyReviewerAttestation() in verify.ts (diese Datei) sie schon lange definieren -- wer sich auf
+# diesen Python-Pfad verliess, bekam fuer validation_attestation/reviewer_attestation ueberhaupt
+# keine Pruefung. Identisches Pinning-Niveau wie der bestehende verify_epistemic_gate_binding()
+# oben (roher Text-/key_id()-Vergleich) -- die DER-Byte-Haertung (same_key_material(), siehe
+# alex-core) ist hier bewusst NICHT mitgezogen, das ist der separate, bereits offene A-078-Strang
+# in anderen PRs dieses Repos.
+def verify_validation_attestation(attestation: dict[str, Any], trusted_key: str, expected_commit: str) -> tuple[bool, str | None]:
+    public_key = attestation.get("public_key")
+    if public_key != trusted_key or attestation.get("signer_key_id") != key_id(trusted_key):
+        return False, "untrusted_evidence_runner"
+    if attestation.get("schema_version") != "validation-attestation@1.0" or attestation.get("repository_commit") != expected_commit:
+        return False, "validation_scope_mismatch"
+    if attestation.get("environment_sha256") != sha256_bytes(canonical_evidence_bytes(attestation.get("environment"))):
+        return False, "environment_hash_mismatch"
+    report_hashes = (attestation.get("stdout_sha256"), attestation.get("stderr_sha256"), attestation.get("report_sha256"))
+    if not all(isinstance(value, str) and _HEX64.match(value) for value in report_hashes):
+        return False, "invalid_report_hash"
+    payload = {key: value for key, value in attestation.items() if key not in ("signature", "public_key", "signer_key_id")}
+    if not openssl_verify(public_key, canonical_evidence_bytes(payload), str(attestation.get("signature", ""))):
+        return False, "invalid_validation_signature"
+    if not attestation.get("passed") or attestation.get("exit_code") != 0:
+        return False, "validation_failed"
+    return True, None
+
+
+# Parity zu verifyReviewerAttestation() in verify.ts, gleicher Fund wie oben. bundle_bytes/
+# validation_bytes muessen die ROHEN Dateibytes sein (nicht aus dem geparsten JSON neu
+# serialisiert), sonst matcht bundle_sha256/validation_attestation_sha256 nie.
+def verify_reviewer_attestation(attestation: dict[str, Any], trusted_key: str, bundle_bytes: bytes, validation_bytes: bytes) -> tuple[bool, str | None]:
+    public_key = attestation.get("public_key")
+    if public_key != trusted_key or attestation.get("reviewer_key_id") != key_id(trusted_key):
+        return False, "untrusted_reviewer"
+    if attestation.get("bundle_sha256") != sha256_bytes(bundle_bytes) or attestation.get("validation_attestation_sha256") != sha256_bytes(validation_bytes):
+        return False, "review_scope_mismatch"
+    payload = {key: value for key, value in attestation.items() if key not in ("signature", "public_key", "reviewer_key_id")}
+    if not openssl_verify(public_key, canonical_evidence_bytes(payload), str(attestation.get("signature", ""))):
+        return False, "invalid_reviewer_signature"
+    if attestation.get("decision") != "approved":
+        return False, "review_rejected"
+    return True, None
+
+
 # Bauanleitung Evidence-Standard, Punkt 3 (06.09.2026): "Proof Policies" -- Mindestbeweislage vor
 # einer als "gated" markierten Aktion. Format/Begruendung: spec/policies/README.md. Identische
 # Kopie (Logik, nicht Code) in verify.ts und evidenceBundle.server.ts. Dieser Python-Verifier
@@ -1892,6 +1939,14 @@ def main() -> int:
     # 26.11.2026 (A-043): identisches Muster wie trusted_key/approval_key -- lokale PEM-Datei, kein
     # Netzwerkabruf. purpose=example_evidence in trust_anchor_registry.keys[].
     parser.add_argument("--example-evidence-key", help="Pfad zum oeffentlichen Schluessel des example_evidence-Trust-Ankers (purpose=example_evidence in trust_anchor_registry.keys[]) -- klassifiziert ein damit signiertes Bundle als example_evidence_only statt untrusted_signer, aendert nie das Haupt-Pinning gegen trusted_key.")
+    # 15.12.2026 (externer Kritiker -- Parity-Fund zu argv[5..8] in main() von verify.ts): im
+    # Unterschied zu --example-evidence-key ist dies KEINE rein informative Zusatzpruefung -- ein
+    # vorhandenes --validation-attestation/--reviewer-attestation, das nicht gegen den jeweils
+    # gepinnten Schluessel verifiziert, kippt das Hauptverdikt (exit 3/4), identisch zu verify.ts.
+    parser.add_argument("--validation-attestation", help="Pfad zu einer validation-attestation@1.0-JSON-Datei (ValidationAttestationV1) -- hebt den nachgewiesenen Claim-Ladder auf L2, wenn sie gegen --validation-evidence-key verifiziert.")
+    parser.add_argument("--validation-evidence-key", help="Pfad zum oeffentlichen Schluessel des independent_evidence_runner-Trust-Ankers, gegen den --validation-attestation gepinnt wird.")
+    parser.add_argument("--reviewer-attestation", help="Pfad zu einer reviewer-attestation@1.0-JSON-Datei (ReviewerAttestationV1) -- nur wirksam zusammen mit --validation-attestation, hebt den Claim-Ladder auf L3.")
+    parser.add_argument("--reviewer-key", help="Pfad zum oeffentlichen Schluessel des Reviewer-Trust-Ankers, gegen den --reviewer-attestation gepinnt wird.")
     args = parser.parse_args()
     try:
         with open(args.bundle, encoding="utf-8") as handle:
@@ -1990,6 +2045,40 @@ def main() -> int:
             exit_code = 8
             print("WARNUNG: EXAMPLE EVIDENCE ONLY -- signiert mit dem dedizierten example_evidence-Trust-Anchor-Key (oeffentliche Demo-/Beispiel-Bundles), NICHT mit dem echten evidence_package-Key. Keine echte Evidence.", file=sys.stderr)
         checks = {"signature": "ok", "hash_chain": "ok"}
+        # 15.12.2026 (externer Kritiker -- Parity-Fund zu argv[5..8] in main() von verify.ts):
+        # identische Platzierung VOR den uebrigen Zusatzpruefungen -- ein Fehlschlag hier kippt das
+        # Hauptverdikt (exit 3/4), bevor rfc3161/webauthn/governance ueberhaupt gelaufen sind.
+        if args.validation_attestation:
+            with open(args.validation_attestation, "rb") as handle:
+                validation_bytes = handle.read()
+            validation = json.loads(validation_bytes.decode("utf-8"))
+            evidence_key = ""
+            if args.validation_evidence_key:
+                with open(args.validation_evidence_key, encoding="utf-8") as handle:
+                    evidence_key = handle.read()
+            expected_commit = ((bundle.get("controller_evidence") or {}).get("repository_state") or {}).get("result_commit", "")
+            validation_ok, validation_reason = verify_validation_attestation(validation, evidence_key, expected_commit)
+            if not validation_ok:
+                print(f"Validation verification failed: {validation_reason}", file=sys.stderr)
+                return 3
+            if args.reviewer_attestation:
+                with open(args.bundle, "rb") as handle:
+                    bundle_file_bytes = handle.read()
+                with open(args.reviewer_attestation, encoding="utf-8") as handle:
+                    review = json.load(handle)
+                reviewer_key = ""
+                if args.reviewer_key:
+                    with open(args.reviewer_key, encoding="utf-8") as handle:
+                        reviewer_key = handle.read()
+                review_ok, review_reason = verify_reviewer_attestation(review, reviewer_key, bundle_file_bytes, validation_bytes)
+                if not review_ok:
+                    print(f"Reviewer verification failed: {review_reason}", file=sys.stderr)
+                    return 4
+                print("   independent validation + reviewer signature verified (Claim-Ladder=L3)")
+                checks["independent_reviewer"] = "ok"
+            else:
+                print("   independent validation verified; reviewer signature missing (Claim-Ladder remains L2)")
+                checks["independent_reviewer"] = "validation_only"
         timestamp = bundle.get("rfc3161_timestamp")
         if isinstance(timestamp, dict):
             binding_ok, binding_reason = verify_rfc3161_binding(bundle)
