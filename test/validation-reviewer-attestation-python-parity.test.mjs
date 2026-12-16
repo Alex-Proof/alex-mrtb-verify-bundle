@@ -16,6 +16,19 @@ import { verifyValidationAttestation, verifyReviewerAttestation } from "../dist/
 // und Python-Funktion bekommen dieselben Objekte, Verdikt muss byte-/wertgleich sein.
 const verifierDir = fileURLToPath(new URL("..", import.meta.url));
 const sha256 = (v) => createHash("sha256").update(v).digest("hex");
+
+// 16.12.2026 (externer Kritiker, Nachtrag): rewrapped denselben PEM-Koerper auf eine andere
+// Zeilenumbruch-Breite -- derselbe DER-Byteinhalt, nur anders exportiert (z.B. von einem anderen
+// Tool/einer anderen OpenSSL-Version). Reproduziert exakt den Fall aus dem Fund: 48 statt 64
+// Spalten.
+function rewrapPem(pem, width) {
+  const match = /^-----BEGIN ([A-Z0-9 ]+)-----([\s\S]*?)-----END \1-----/.exec(pem.trim());
+  const [, label, body] = match;
+  const compact = body.replace(/\s+/g, "");
+  const lines = [];
+  for (let i = 0; i < compact.length; i += width) lines.push(compact.slice(i, i + width));
+  return `-----BEGIN ${label}-----\n${lines.join("\n")}\n-----END ${label}-----\n`;
+}
 const canonical = (value) => Array.isArray(value) ? `[${value.map(canonical).join(",")}]`
   : value && typeof value === "object"
     ? `{${Object.keys(value).sort().map((k) => `${JSON.stringify(k)}:${canonical(value[k])}`).join(",")}}`
@@ -139,4 +152,48 @@ test("reviewer attestation: ein nicht gepinnter Schluessel wird in TS UND Python
 
   assert.equal(verifyReviewerAttestation(attestation, otherPem, bundle, validation).reason, "untrusted_reviewer");
   assert.equal(pythonReviewer(attestation, otherPem, "bundle", "validation").reason, "untrusted_reviewer");
+});
+
+// 16.12.2026 (externer Kritiker, Nachtrag): reproduziert den gemeldeten Parity-Gap -- derselbe
+// Ankerschluessel, nur mit 48 statt 64 Spalten Zeilenumbruch re-exportiert. Nur Python wird hier
+// direkt geprueft (nicht gegen dist/verify.js verglichen): dieser Branch (PR #61) enthaelt noch
+// nicht PR #56s normalizePem()-Fix in verifyValidationAttestation()/verifyReviewerAttestation()
+// selbst (Commit 90451d6 lebt auf dem anderen Branch) -- das lokale dist/verify.js wuerde hier
+// also faelschlich ablehnen und keine echte TS-Erwartung liefern. Der Test beweist nur, was er
+// beweisen muss: Python akzeptiert den rewrapped Anchor jetzt, nicht mehr nur den byte-exakten.
+test("validation attestation: Python akzeptiert denselben Ankerschluessel nach 48-Spalten-Rewrap (Parity zu verify.ts PR #56 Commit 90451d6)", () => {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const pem = publicKey.export({ type: "spki", format: "pem" }).toString();
+  const rewrappedPem = rewrapPem(pem, 48);
+  assert.notEqual(pem, rewrappedPem);
+  const environment = { image_digest: `node@sha256:${"a".repeat(64)}`, network: "none" };
+  const payload = {
+    schema_version: "validation-attestation@1.0", producer: "independent_evidence_runner", repository_commit: "commit-a",
+    environment, environment_sha256: sha256(canonical(environment)), started_at: "2026-08-27T00:00:00Z", completed_at: "2026-08-27T00:01:00Z",
+    duration_ms: 60000, exit_code: 0, passed: true, stdout_sha256: "b".repeat(64), stderr_sha256: "c".repeat(64), report_sha256: "d".repeat(64),
+  };
+  const attestation = {
+    ...payload, signer_key_id: `ed25519:${sha256(pem)}`, public_key: pem,
+    signature: sign(null, Buffer.from(canonical(payload)), privateKey).toString("base64"),
+  };
+
+  assert.deepEqual(pythonValidation(attestation, rewrappedPem, "commit-a"), { ok: true, reason: null });
+});
+
+test("reviewer attestation: Python akzeptiert denselben Ankerschluessel nach 48-Spalten-Rewrap (Parity zu verify.ts PR #56 Commit 90451d6)", () => {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const pem = publicKey.export({ type: "spki", format: "pem" }).toString();
+  const rewrappedPem = rewrapPem(pem, 48);
+  assert.notEqual(pem, rewrappedPem);
+  const bundle = Buffer.from("bundle"); const validation = Buffer.from("validation");
+  const payload = {
+    schema_version: "reviewer-attestation@1.0", reviewer_id: "reviewer-server-1", decision: "approved",
+    reviewed_at: "2026-08-27T00:02:00Z", bundle_sha256: sha256(bundle), validation_attestation_sha256: sha256(validation),
+  };
+  const attestation = {
+    ...payload, reviewer_key_id: `ed25519:${sha256(pem)}`, public_key: pem,
+    signature: sign(null, Buffer.from(canonical(payload)), privateKey).toString("base64"),
+  };
+
+  assert.deepEqual(pythonReviewer(attestation, rewrappedPem, "bundle", "validation"), { ok: true, reason: null });
 });

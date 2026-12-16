@@ -1401,13 +1401,26 @@ _HEX64 = re.compile(r"^[a-f0-9]{64}$")
 # verify_reviewer_attestation() hatten hier keine Entsprechung, obwohl verifyValidationAttestation()/
 # verifyReviewerAttestation() in verify.ts (diese Datei) sie schon lange definieren -- wer sich auf
 # diesen Python-Pfad verliess, bekam fuer validation_attestation/reviewer_attestation ueberhaupt
-# keine Pruefung. Identisches Pinning-Niveau wie der bestehende verify_epistemic_gate_binding()
-# oben (roher Text-/key_id()-Vergleich) -- die DER-Byte-Haertung (same_key_material(), siehe
-# alex-core) ist hier bewusst NICHT mitgezogen, das ist der separate, bereits offene A-078-Strang
-# in anderen PRs dieses Repos.
+# keine Pruefung. Gleiches Pinning-Niveau wie der bestehende verify_epistemic_gate_binding()
+# oben -- die DER-Byte-Haertung (same_key_material(), siehe alex-core) ist hier bewusst NICHT
+# mitgezogen, das ist der separate, bereits offene A-078-Strang in anderen PRs dieses Repos.
+#
+# 16.12.2026 (externer Kritiker, Nachtrag): der urspruengliche Vergleich war roher Text-/
+# key_id()-Vergleich ohne normalize_pem() -- derselbe Anchor-Schluessel, nur mit anderer
+# Zeilenumbruch-Breite (z.B. 48 statt 64 Spalten) re-exportiert, fiel hier weiterhin auf
+# untrusted_evidence_runner/untrusted_reviewer durch, waehrend verify.ts fuer dieselben zwei
+# Funktionen bereits auf normalizePem()/evidenceSignerKeyId() normalisiert (Commit 90451d6,
+# PR #56). Ohne diesen Fix haette das Mergen beider PRs eine echte TS/Python-Divergenz erzeugt:
+# ein Bundle waere in TS verifiziert (L3), in Python aber untrusted gewesen. Jetzt auf
+# normalize_pem()/key_id(normalisiert) gezogen -- denselben Vergleichsmuster, das an jeder
+# anderen Pinning-Stelle in dieser Datei schon genutzt wird (siehe approval_attestation-Check
+# oben). Label-Unabhaengigkeit (evidenceSignerKeyId()-Kanonisierung) bleibt weiterhin der
+# separate A-078-Strang, hier nicht mitgezogen.
 def verify_validation_attestation(attestation: dict[str, Any], trusted_key: str, expected_commit: str) -> tuple[bool, str | None]:
     public_key = attestation.get("public_key")
-    if public_key != trusted_key or attestation.get("signer_key_id") != key_id(trusted_key):
+    normalized_trusted_key = normalize_pem(trusted_key)
+    normalized_public_key = normalize_pem(public_key) if isinstance(public_key, str) else public_key
+    if normalized_public_key != normalized_trusted_key or attestation.get("signer_key_id") != key_id(normalized_trusted_key):
         return False, "untrusted_evidence_runner"
     if attestation.get("schema_version") != "validation-attestation@1.0" or attestation.get("repository_commit") != expected_commit:
         return False, "validation_scope_mismatch"
@@ -1427,9 +1440,13 @@ def verify_validation_attestation(attestation: dict[str, Any], trusted_key: str,
 # Parity zu verifyReviewerAttestation() in verify.ts, gleicher Fund wie oben. bundle_bytes/
 # validation_bytes muessen die ROHEN Dateibytes sein (nicht aus dem geparsten JSON neu
 # serialisiert), sonst matcht bundle_sha256/validation_attestation_sha256 nie.
+#
+# 16.12.2026: gleicher normalize_pem()-Nachtrag wie bei verify_validation_attestation() oben.
 def verify_reviewer_attestation(attestation: dict[str, Any], trusted_key: str, bundle_bytes: bytes, validation_bytes: bytes) -> tuple[bool, str | None]:
     public_key = attestation.get("public_key")
-    if public_key != trusted_key or attestation.get("reviewer_key_id") != key_id(trusted_key):
+    normalized_trusted_key = normalize_pem(trusted_key)
+    normalized_public_key = normalize_pem(public_key) if isinstance(public_key, str) else public_key
+    if normalized_public_key != normalized_trusted_key or attestation.get("reviewer_key_id") != key_id(normalized_trusted_key):
         return False, "untrusted_reviewer"
     if attestation.get("bundle_sha256") != sha256_bytes(bundle_bytes) or attestation.get("validation_attestation_sha256") != sha256_bytes(validation_bytes):
         return False, "review_scope_mismatch"
