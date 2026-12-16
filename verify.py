@@ -104,6 +104,7 @@ def sha256_text(value: str) -> str:
 # Ausgabelabel ist ohnehin hartcodiert "PUBLIC KEY"), braucht also eine Regex ohne diese
 # Backreference-Kopplung. _PEM_BLOCK selbst bleibt unveraendert fuer normalize_pem() (dort ist die
 # Backreference richtig, weil das Original-Label erhalten werden soll).
+_PEM_BLOCK = re.compile(r"-----BEGIN ([A-Z0-9 ]+)-----(.*?)-----END \1-----", re.S)
 _PEM_BODY = re.compile(r"-----BEGIN [A-Z0-9 ]+-----(.*?)-----END [A-Z0-9 ]+-----", re.S)
 
 
