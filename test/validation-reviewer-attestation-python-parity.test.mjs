@@ -29,6 +29,41 @@ function rewrapPem(pem, width) {
   for (let i = 0; i < compact.length; i += width) lines.push(compact.slice(i, i + width));
   return `-----BEGIN ${label}-----\n${lines.join("\n")}\n-----END ${label}-----\n`;
 }
+
+// 17.12.2026 (externer Kritiker, zweiter Nachtrag): derselbe DER-Inhalt, nur mit abweichendem
+// PEM-Label re-exportiert (z.B. von einem Tool, das SPKI-Keys als "RSA PUBLIC KEY" statt
+// "PUBLIC KEY" ausgibt). normalize_pem() allein liess das bisher textuell abweichen.
+function relabelPem(pem, newLabel) {
+  const match = /^-----BEGIN ([A-Z0-9 ]+)-----([\s\S]*?)-----END \1-----/.exec(pem.trim());
+  const [, , body] = match;
+  const compact = body.replace(/\s+/g, "");
+  return `-----BEGIN ${newLabel}-----\n${compact}\n-----END ${newLabel}-----\n`;
+}
+
+// 17.12.2026 (externer Kritiker, zweiter Nachtrag): flippt ein ungenutztes Bit im letzten
+// Base64-Zeichen vor dem Padding -- der Spec nach muss dieses Bit 0 sein, decodiert aber bei
+// jedem Decoder (Python b64decode, Node Buffer.from) identisch zu denselben DER-Bytes. Sucht per
+// Brute-Force ueber das Base64-Alphabet nach einem abweichenden letzten Zeichen, das auf dieselben
+// Bytes decodiert.
+function paddingBitVariantPem(pem) {
+  const match = /^-----BEGIN ([A-Z0-9 ]+)-----([\s\S]*?)-----END \1-----/.exec(pem.trim());
+  const [, label, body] = match;
+  const compact = body.replace(/\s+/g, "");
+  const original = Buffer.from(compact, "base64");
+  const withoutPad = compact.replace(/=+$/, "");
+  const padLen = compact.length - withoutPad.length;
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  const lastIdx = withoutPad.length - 1;
+  for (const ch of alphabet) {
+    if (ch === withoutPad[lastIdx]) continue;
+    const candidate = withoutPad.slice(0, lastIdx) + ch + "=".repeat(padLen);
+    const decoded = Buffer.from(candidate, "base64");
+    if (decoded.equals(original)) {
+      return `-----BEGIN ${label}-----\n${candidate}\n-----END ${label}-----\n`;
+    }
+  }
+  throw new Error("no padding-bit variant found for this key (unexpected DER length)");
+}
 const canonical = (value) => Array.isArray(value) ? `[${value.map(canonical).join(",")}]`
   : value && typeof value === "object"
     ? `{${Object.keys(value).sort().map((k) => `${JSON.stringify(k)}:${canonical(value[k])}`).join(",")}}`
@@ -196,4 +231,87 @@ test("reviewer attestation: Python akzeptiert denselben Ankerschluessel nach 48-
   };
 
   assert.deepEqual(pythonReviewer(attestation, rewrappedPem, "bundle", "validation"), { ok: true, reason: null });
+});
+
+// 17.12.2026 (externer Kritiker, zweiter Nachtrag -- echter Fund): der 48-Spalten-Rewrap-Fix
+// (normalize_pem()) deckte weder Label- noch Padding-Bit-Varianten ab. Dieser Branch (PR #61)
+// enthaelt jetzt die same_key_material()-Parity zu verify.ts (sameKeyMaterial() seit Commit
+// b7c153c), deshalb hier echte TS-UND-Python-Pruefung, nicht nur Python-only wie beim Rewrap-Test
+// oben (der extra dokumentierte, warum dist/verify.js dort nicht herangezogen werden konnte).
+test("validation attestation: TS und Python akzeptieren einen anders gelabelten Anchor-Schluessel (identisches DER)", () => {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const pem = publicKey.export({ type: "spki", format: "pem" }).toString();
+  const relabeledTrustedKey = relabelPem(pem, "RSA PUBLIC KEY");
+  assert.notEqual(pem, relabeledTrustedKey);
+  const environment = { image_digest: `node@sha256:${"a".repeat(64)}`, network: "none" };
+  const payload = {
+    schema_version: "validation-attestation@1.0", producer: "independent_evidence_runner", repository_commit: "commit-a",
+    environment, environment_sha256: sha256(canonical(environment)), started_at: "2026-08-27T00:00:00Z", completed_at: "2026-08-27T00:01:00Z",
+    duration_ms: 60000, exit_code: 0, passed: true, stdout_sha256: "b".repeat(64), stderr_sha256: "c".repeat(64), report_sha256: "d".repeat(64),
+  };
+  const attestation = {
+    ...payload, signer_key_id: `ed25519:${sha256(pem)}`, public_key: pem,
+    signature: sign(null, Buffer.from(canonical(payload)), privateKey).toString("base64"),
+  };
+
+  assert.deepEqual(verifyValidationAttestation(attestation, relabeledTrustedKey, "commit-a"), { ok: true });
+  assert.deepEqual(pythonValidation(attestation, relabeledTrustedKey, "commit-a"), { ok: true, reason: null });
+});
+
+test("validation attestation: TS und Python akzeptieren einen Anchor-Schluessel mit anderem Padding-Bit (identisches DER)", () => {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const pem = publicKey.export({ type: "spki", format: "pem" }).toString();
+  const paddingVariantTrustedKey = paddingBitVariantPem(pem);
+  assert.notEqual(pem, paddingVariantTrustedKey);
+  const environment = { image_digest: `node@sha256:${"a".repeat(64)}`, network: "none" };
+  const payload = {
+    schema_version: "validation-attestation@1.0", producer: "independent_evidence_runner", repository_commit: "commit-a",
+    environment, environment_sha256: sha256(canonical(environment)), started_at: "2026-08-27T00:00:00Z", completed_at: "2026-08-27T00:01:00Z",
+    duration_ms: 60000, exit_code: 0, passed: true, stdout_sha256: "b".repeat(64), stderr_sha256: "c".repeat(64), report_sha256: "d".repeat(64),
+  };
+  const attestation = {
+    ...payload, signer_key_id: `ed25519:${sha256(pem)}`, public_key: pem,
+    signature: sign(null, Buffer.from(canonical(payload)), privateKey).toString("base64"),
+  };
+
+  assert.deepEqual(verifyValidationAttestation(attestation, paddingVariantTrustedKey, "commit-a"), { ok: true });
+  assert.deepEqual(pythonValidation(attestation, paddingVariantTrustedKey, "commit-a"), { ok: true, reason: null });
+});
+
+test("reviewer attestation: TS und Python akzeptieren einen anders gelabelten Anchor-Schluessel (identisches DER)", () => {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const pem = publicKey.export({ type: "spki", format: "pem" }).toString();
+  const relabeledTrustedKey = relabelPem(pem, "RSA PUBLIC KEY");
+  assert.notEqual(pem, relabeledTrustedKey);
+  const bundle = Buffer.from("bundle"); const validation = Buffer.from("validation");
+  const payload = {
+    schema_version: "reviewer-attestation@1.0", reviewer_id: "reviewer-server-1", decision: "approved",
+    reviewed_at: "2026-08-27T00:02:00Z", bundle_sha256: sha256(bundle), validation_attestation_sha256: sha256(validation),
+  };
+  const attestation = {
+    ...payload, reviewer_key_id: `ed25519:${sha256(pem)}`, public_key: pem,
+    signature: sign(null, Buffer.from(canonical(payload)), privateKey).toString("base64"),
+  };
+
+  assert.deepEqual(verifyReviewerAttestation(attestation, relabeledTrustedKey, bundle, validation), { ok: true });
+  assert.deepEqual(pythonReviewer(attestation, relabeledTrustedKey, "bundle", "validation"), { ok: true, reason: null });
+});
+
+test("reviewer attestation: TS und Python akzeptieren einen Anchor-Schluessel mit anderem Padding-Bit (identisches DER)", () => {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const pem = publicKey.export({ type: "spki", format: "pem" }).toString();
+  const paddingVariantTrustedKey = paddingBitVariantPem(pem);
+  assert.notEqual(pem, paddingVariantTrustedKey);
+  const bundle = Buffer.from("bundle"); const validation = Buffer.from("validation");
+  const payload = {
+    schema_version: "reviewer-attestation@1.0", reviewer_id: "reviewer-server-1", decision: "approved",
+    reviewed_at: "2026-08-27T00:02:00Z", bundle_sha256: sha256(bundle), validation_attestation_sha256: sha256(validation),
+  };
+  const attestation = {
+    ...payload, reviewer_key_id: `ed25519:${sha256(pem)}`, public_key: pem,
+    signature: sign(null, Buffer.from(canonical(payload)), privateKey).toString("base64"),
+  };
+
+  assert.deepEqual(verifyReviewerAttestation(attestation, paddingVariantTrustedKey, bundle, validation), { ok: true });
+  assert.deepEqual(pythonReviewer(attestation, paddingVariantTrustedKey, "bundle", "validation"), { ok: true, reason: null });
 });

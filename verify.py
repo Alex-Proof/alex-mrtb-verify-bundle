@@ -1410,17 +1410,23 @@ _HEX64 = re.compile(r"^[a-f0-9]{64}$")
 # Zeilenumbruch-Breite (z.B. 48 statt 64 Spalten) re-exportiert, fiel hier weiterhin auf
 # untrusted_evidence_runner/untrusted_reviewer durch, waehrend verify.ts fuer dieselben zwei
 # Funktionen bereits auf normalizePem()/evidenceSignerKeyId() normalisiert (Commit 90451d6,
-# PR #56). Ohne diesen Fix haette das Mergen beider PRs eine echte TS/Python-Divergenz erzeugt:
-# ein Bundle waere in TS verifiziert (L3), in Python aber untrusted gewesen. Jetzt auf
-# normalize_pem()/key_id(normalisiert) gezogen -- denselben Vergleichsmuster, das an jeder
-# anderen Pinning-Stelle in dieser Datei schon genutzt wird (siehe approval_attestation-Check
-# oben). Label-Unabhaengigkeit (evidenceSignerKeyId()-Kanonisierung) bleibt weiterhin der
-# separate A-078-Strang, hier nicht mitgezogen.
+# PR #56). Zwischenfix auf normalize_pem()/key_id(normalisiert) gezogen -- aber das blieb ein
+# reiner TEXT-Vergleich.
+#
+# 17.12.2026 (externer Kritiker, zweiter Nachtrag -- echter Fund): normalize_pem() allein deckt
+# weder Label- noch Padding-Bit-Varianten ab (derselbe DER-Inhalt, z.B. mit "RSA PUBLIC KEY"
+# statt "PUBLIC KEY" gelabelt, oder mit anderen ungenutzten Bits im letzten Base64-Zeichen vor
+# dem Padding re-exportiert) -- und weil der Vergleich ein `or` ist, schlaegt der Text-Vergleich
+# links zuerst fehl und lehnt ab, bevor die key_id()-Seite (die ueber
+# _canonical_key_body_for_hash() bereits label-/padding-unabhaengig waere) ueberhaupt greifen
+# kann. verify.ts nutzt fuer dieselben zwei Funktionen laengst sameKeyMaterial() (DER-Byte-
+# Vergleich, seit Commit b7c153c/A-075), und JEDE andere Pinning-Stelle in dieser Datei
+# (z.B. verify_epistemic_gate_binding() oben) ebenfalls same_key_material() + key_id(trusted_key)
+# -- "gleiches Pinning-Niveau wie jede andere Stelle" war also bisher falsch. Jetzt auf exakt
+# dasselbe, bereits etablierte Muster gezogen.
 def verify_validation_attestation(attestation: dict[str, Any], trusted_key: str, expected_commit: str) -> tuple[bool, str | None]:
     public_key = attestation.get("public_key")
-    normalized_trusted_key = normalize_pem(trusted_key)
-    normalized_public_key = normalize_pem(public_key) if isinstance(public_key, str) else public_key
-    if normalized_public_key != normalized_trusted_key or attestation.get("signer_key_id") != key_id(normalized_trusted_key):
+    if not isinstance(public_key, str) or not same_key_material(public_key, trusted_key) or attestation.get("signer_key_id") != key_id(trusted_key):
         return False, "untrusted_evidence_runner"
     if attestation.get("schema_version") != "validation-attestation@1.0" or attestation.get("repository_commit") != expected_commit:
         return False, "validation_scope_mismatch"
@@ -1441,12 +1447,10 @@ def verify_validation_attestation(attestation: dict[str, Any], trusted_key: str,
 # validation_bytes muessen die ROHEN Dateibytes sein (nicht aus dem geparsten JSON neu
 # serialisiert), sonst matcht bundle_sha256/validation_attestation_sha256 nie.
 #
-# 16.12.2026: gleicher normalize_pem()-Nachtrag wie bei verify_validation_attestation() oben.
+# 17.12.2026: gleicher same_key_material()-Nachtrag wie bei verify_validation_attestation() oben.
 def verify_reviewer_attestation(attestation: dict[str, Any], trusted_key: str, bundle_bytes: bytes, validation_bytes: bytes) -> tuple[bool, str | None]:
     public_key = attestation.get("public_key")
-    normalized_trusted_key = normalize_pem(trusted_key)
-    normalized_public_key = normalize_pem(public_key) if isinstance(public_key, str) else public_key
-    if normalized_public_key != normalized_trusted_key or attestation.get("reviewer_key_id") != key_id(normalized_trusted_key):
+    if not isinstance(public_key, str) or not same_key_material(public_key, trusted_key) or attestation.get("reviewer_key_id") != key_id(trusted_key):
         return False, "untrusted_reviewer"
     if attestation.get("bundle_sha256") != sha256_bytes(bundle_bytes) or attestation.get("validation_attestation_sha256") != sha256_bytes(validation_bytes):
         return False, "review_scope_mismatch"
