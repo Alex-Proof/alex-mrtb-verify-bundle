@@ -62,7 +62,9 @@ function sha256(value: string | Buffer): string { return createHash("sha256").up
 
 export function verifyValidationAttestation(attestation: ValidationAttestationV1, trustedPublicKey: string, expectedCommit: string): { ok: boolean; reason?: string } {
   const { signature, public_key, signer_key_id, ...payload } = attestation;
-  if (public_key !== trustedPublicKey || signer_key_id !== `ed25519:${sha256(trustedPublicKey)}`) return { ok: false, reason: "untrusted_evidence_runner" };
+  // 09.12.2026 (A-075/A-078-Nachtrag, externer Kritiker): DER-Byte-Vergleich statt PEM-Text/Hash-
+  // Text-Vergleich, s. Kommentar bei sameKeyMaterial()/canonicalKeyBodyForHash() unten.
+  if (!sameKeyMaterial(public_key, trustedPublicKey) || signer_key_id !== evidenceSignerKeyId(trustedPublicKey)) return { ok: false, reason: "untrusted_evidence_runner" };
   if (attestation.schema_version !== "validation-attestation@1.0" || attestation.repository_commit !== expectedCommit) return { ok: false, reason: "validation_scope_mismatch" };
   if (attestation.environment_sha256 !== sha256(canonical(attestation.environment))) return { ok: false, reason: "environment_hash_mismatch" };
   if (![attestation.stdout_sha256, attestation.stderr_sha256, attestation.report_sha256].every(h => /^[a-f0-9]{64}$/.test(h))) return { ok: false, reason: "invalid_report_hash" };
@@ -73,7 +75,9 @@ export function verifyValidationAttestation(attestation: ValidationAttestationV1
 
 export function verifyReviewerAttestation(attestation: ReviewerAttestationV1, trustedPublicKey: string, bundleBytes: Buffer, validationBytes: Buffer): { ok: boolean; reason?: string } {
   const { signature, public_key, reviewer_key_id, ...payload } = attestation;
-  if (public_key !== trustedPublicKey || reviewer_key_id !== `ed25519:${sha256(trustedPublicKey)}`) return { ok: false, reason: "untrusted_reviewer" };
+  // 09.12.2026 (A-075/A-078-Nachtrag, externer Kritiker): DER-Byte-Vergleich statt PEM-Text/Hash-
+  // Text-Vergleich, s. Kommentar bei sameKeyMaterial()/canonicalKeyBodyForHash() unten.
+  if (!sameKeyMaterial(public_key, trustedPublicKey) || reviewer_key_id !== evidenceSignerKeyId(trustedPublicKey)) return { ok: false, reason: "untrusted_reviewer" };
   if (attestation.bundle_sha256 !== sha256(bundleBytes) || attestation.validation_attestation_sha256 !== sha256(validationBytes)) return { ok: false, reason: "review_scope_mismatch" };
   if (!verify(null, Buffer.from(canonical(payload)), public_key, Buffer.from(signature, "base64"))) return { ok: false, reason: "invalid_reviewer_signature" };
   if (attestation.decision !== "approved") return { ok: false, reason: "review_rejected" };
@@ -196,12 +200,64 @@ export interface ObserverReceipt {
   observer_url: string;
   leaf_index: number;
   received_at: string;
+  /** Offline-verifiable observer signature (Nov 2026): Ed25519 signature (base64) over the
+   *  canonicalized receipt fields, in addition to the existing live Merkle check
+   *  (crossCheckObserverReceipt()), not a replacement for it. Optional: any bundle from before the
+   *  observer started signing receipts lacks this field; a missing field leaves prior behavior
+   *  unchanged (no fail in verifyObserverReceiptSignatureOffline() below, just "not checkable"). */
+  signature?: string;
 }
 
 /** Mirrors adapters/observerRelay.server.ts (no shared import between server and this standalone verifier). */
 export interface ExecutionLogReceipt extends ObserverReceipt {
   entry_hash: string;
   sequence: number;
+}
+
+const OBSERVER_SIGNATURE_SCHEMA = "observer-signature@1.0" as const;
+
+interface ObserverSignaturePayload {
+  schema_version: typeof OBSERVER_SIGNATURE_SCHEMA;
+  entry_type: string;
+  bundle_id: string;
+  run_id: string;
+  leaf_index: number;
+  received_at: string;
+  bundle_sha256?: string;
+  observation_digest_sha256?: string;
+  entry_hash?: string;
+}
+
+/** Standalone mirror of verifyObserverReceiptSignatureOffline() in the alex-core server adapter
+ *  (adapters/observerRelay.server.ts) -- same semantics, no shared import, same convention as the
+ *  rest of this file. Offline (no network, no observer reachability needed): checks only that the
+ *  embedded signature matches the pinned observer public key -- additive to the existing
+ *  fail-closed live check crossCheckObserverReceipt() below, not a replacement for it.
+ *  bundle_sha256 is RECOMPUTED from the bundle itself, never taken from the receipt -- otherwise a
+ *  tampered bundle payload could pass under a genuine signature issued for a DIFFERENT hash. */
+export function verifyObserverReceiptSignatureOffline<T extends {
+  bundle_id: string; run_id: string; observer_receipt?: ObserverReceipt; epistemic_gate?: unknown; receipt_chain_entry?: unknown; independent_verifier_attestation?: unknown;
+}>(bundle: T, observerSigningPublicKeyPem?: string): { ok: boolean; reason?: string } {
+  const receipt = bundle.observer_receipt;
+  if (!receipt) return { ok: false, reason: "not_applicable_no_observer_receipt" };
+  if (!receipt.signature) return { ok: false, reason: "signature_missing" };
+  if (!observerSigningPublicKeyPem) return { ok: false, reason: "no_observer_signing_public_key_pinned" };
+
+  const { observer_receipt, epistemic_gate, receipt_chain_entry: _chainEntry, independent_verifier_attestation: _independentVerifierIgnored, ...withoutObserverReceipt } = bundle;
+  const bundleSha256 = sha256(JSON.stringify(withoutObserverReceipt));
+  const payload: ObserverSignaturePayload = {
+    schema_version: OBSERVER_SIGNATURE_SCHEMA, entry_type: "bundle_attestation@1.0",
+    bundle_id: bundle.bundle_id, run_id: bundle.run_id,
+    leaf_index: receipt.leaf_index, received_at: receipt.received_at,
+    bundle_sha256: bundleSha256,
+  };
+  let valid: boolean;
+  try {
+    valid = verify(null, Buffer.from(canonical(payload), "utf8"), observerSigningPublicKeyPem, Buffer.from(receipt.signature, "base64"));
+  } catch {
+    return { ok: false, reason: "observer_signature_invalid" };
+  }
+  return valid ? { ok: true } : { ok: false, reason: "observer_signature_invalid" };
 }
 
 export interface ApprovalAttestationV1 {
@@ -329,7 +385,9 @@ export function verifyEpistemicGateBinding(bundleIn: EvidenceBundle, trustedPubl
   if (!bundle.epistemic_gate) return { ok: false, reason: "epistemic_gate_not_attached" };
   const { epistemic_gate, ...withoutGate } = bundle;
   const { signature, public_key, signer_key_id, ...payload } = epistemic_gate;
-  if (public_key !== trustedPublicKey || signer_key_id !== evidenceSignerKeyId(trustedPublicKey)) {
+  // 09.12.2026 (A-075/A-078-Nachtrag, externer Kritiker): DER-Byte-Vergleich statt PEM-Text/Hash-
+  // Text-Vergleich, s. Kommentar bei sameKeyMaterial()/canonicalKeyBodyForHash() unten.
+  if (!sameKeyMaterial(public_key, trustedPublicKey) || signer_key_id !== evidenceSignerKeyId(trustedPublicKey)) {
     return { ok: false, reason: "untrusted_epistemic_gate_signer" };
   }
   const expectedBundleSha256 = sha256(JSON.stringify(withoutGate));
@@ -842,7 +900,10 @@ export function verifyVerifierBindingManifestV1(
   if (bundle.approval_attestation) {
     if (!trustedApprovalPublicKey) return { ok: false, reason: "missing_approval_trust_anchor" };
     const { signature: approvalSignature, public_key: approvalPublicKey, signer_key_id, ...approvalPayload } = bundle.approval_attestation;
-    if (approvalPublicKey !== trustedApprovalPublicKey || signer_key_id !== evidenceSignerKeyId(trustedApprovalPublicKey)) {
+    const normalizedTrustedApprovalPublicKey = normalizePem(trustedApprovalPublicKey);
+    // 09.12.2026 (A-075/A-078-Nachtrag, externer Kritiker): DER-Byte-Vergleich statt PEM-Text/Hash-
+    // Text-Vergleich, s. Kommentar bei sameKeyMaterial()/canonicalKeyBodyForHash() unten.
+    if (!sameKeyMaterial(approvalPublicKey, normalizedTrustedApprovalPublicKey) || signer_key_id !== evidenceSignerKeyId(normalizedTrustedApprovalPublicKey)) {
       return { ok: false, reason: "untrusted_approval_signer" };
     }
     if (!verify(null, Buffer.from(JSON.stringify(approvalPayload)), approvalPublicKey, Buffer.from(approvalSignature, "base64"))) {
@@ -912,7 +973,9 @@ function recomputePassportHistoryEntryHash(entry: AgentPassportHistoryEntryV1): 
  *  Export-Signatur ueber die gesamte Kette gegen trustedPublicKey. */
 export function verifyAgentPassportHistoryV1(bundle: AgentPassportHistoryExportV1, trustedPublicKey: string): { ok: boolean; reason?: string } {
   if (bundle.schema_version !== "agent-passport-history@1.0") return { ok: false, reason: "unsupported_schema_version" };
-  if (bundle.public_key !== trustedPublicKey) return { ok: false, reason: "untrusted_signer" };
+  // 09.12.2026 (A-075-Nachtrag, externer Kritiker): DER-Byte-Vergleich statt PEM-Text-Vergleich, s.
+  // Kommentar bei sameKeyMaterial()/canonicalKeyBodyForHash() oben.
+  if (!sameKeyMaterial(bundle.public_key, trustedPublicKey)) return { ok: false, reason: "untrusted_signer" };
 
   let expectedPrev = PASSPORT_HISTORY_GENESIS_HASH;
   for (let i = 0; i < bundle.entries.length; i++) {
@@ -948,7 +1011,9 @@ export interface AgentPassportCardArtifactV1 {
 
 export function verifyAgentPassportCardV1(artifact: AgentPassportCardArtifactV1, trustedPublicKey: string): { ok: boolean; reason?: string } {
   if (artifact.schema_version !== "agent-passport-card@1.0") return { ok: false, reason: "unsupported_schema_version" };
-  if (artifact.public_key !== trustedPublicKey || artifact.signer_key_id !== evidenceSignerKeyId(trustedPublicKey)) return { ok: false, reason: "untrusted_signer" };
+  // 09.12.2026 (A-075/A-078-Nachtrag, externer Kritiker): DER-Byte-Vergleich statt PEM-Text/Hash-
+  // Text-Vergleich, s. Kommentar bei sameKeyMaterial()/canonicalKeyBodyForHash() unten.
+  if (!sameKeyMaterial(artifact.public_key, trustedPublicKey) || artifact.signer_key_id !== evidenceSignerKeyId(trustedPublicKey)) return { ok: false, reason: "untrusted_signer" };
   const identity = createHash("sha256").update(canonical({
     adapter_binary_hash: artifact.passport.adapter_binary_hash ?? null,
     model_version: artifact.passport.model_version,
@@ -1012,7 +1077,9 @@ export interface ChallengeResponseArtifactV1 {
  *  der signierten Nutzlast) -- kein zweiter, redundanter Hash-Check darauf noetig. */
 export function verifyChallengeResponseArtifactV1(artifact: ChallengeResponseArtifactV1, trustedPublicKey: string): { ok: boolean; reason?: string } {
   if (artifact.schema_version !== "challenge-response@1.0") return { ok: false, reason: "unsupported_schema_version" };
-  if (artifact.public_key !== trustedPublicKey || artifact.signer_key_id !== `ed25519:${sha256(trustedPublicKey)}`) {
+  // 09.12.2026 (A-075/A-078-Nachtrag, externer Kritiker): DER-Byte-Vergleich statt PEM-Text/Hash-
+  // Text-Vergleich, s. Kommentar bei sameKeyMaterial()/canonicalKeyBodyForHash() oben.
+  if (!sameKeyMaterial(artifact.public_key, trustedPublicKey) || artifact.signer_key_id !== evidenceSignerKeyId(trustedPublicKey)) {
     return { ok: false, reason: "untrusted_signer" };
   }
 
@@ -1192,7 +1259,9 @@ function evaluatePhpExposureVerdict(
  *  Bewertung folgt tatsaechlich aus den eingebetteten Rohdaten". */
 export function verifyPhpExposureEvidenceArtifactV1(artifact: PhpExposureEvidenceArtifactV1, trustedPublicKey: string): { ok: boolean; reason?: string } {
   if (artifact.schema_version !== "php-exposure-evidence@1.0") return { ok: false, reason: "unsupported_schema_version" };
-  if (artifact.public_key !== trustedPublicKey || artifact.signer_key_id !== `ed25519:${sha256(trustedPublicKey)}`) {
+  // 09.12.2026 (A-075/A-078-Nachtrag, externer Kritiker): DER-Byte-Vergleich statt PEM-Text/Hash-
+  // Text-Vergleich, s. Kommentar bei sameKeyMaterial()/canonicalKeyBodyForHash() oben.
+  if (!sameKeyMaterial(artifact.public_key, trustedPublicKey) || artifact.signer_key_id !== evidenceSignerKeyId(trustedPublicKey)) {
     return { ok: false, reason: "untrusted_signer" };
   }
 
@@ -2402,8 +2471,93 @@ export function deriveOutcomeFromTrace(capability: string, events: string[]): "v
   return "inconclusive";
 }
 
+// 11.12.2026 (externer Kritiker -- echter Fund): Buffer.from(str, "base64") wirft nie -- ein
+// Stoerzeichen im Koerper (z.B. ein eingestreutes "*") wird beim Decode stillschweigend ignoriert,
+// das Ergebnis ist bytegleich zum unveraenderten Koerper. Ein echter PEM-Parser (OpenSSL/Node
+// crypto.createPublicKey) laedt dasselbe PEM dagegen gar nicht. isStrictBase64() erzwingt denselben
+// Massstab (Alphabet + Laenge/Padding-Form), bevor canonicalKeyBodyForHash()/sameKeyMaterial() Bytes
+// vergleichen.
+function isStrictBase64(value: string): boolean {
+  return /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value);
+}
+
+// 09.12.2026 (A-078-Nachtrag, externer Kritiker -- echter Fund, Parity zu alex-core): hasht NICHT
+// die rohen DER-Bytes (das aendert die Hash-BASIS fuer JEDEN jemals ausgestellten signer_key_id,
+// ein bereits einmal in alex-core probierter und zurueckgerollter Breaking-Change-Ansatz), sondern
+// den per Base64-Decode->Encode-Roundtrip kanonisierten PEM-TEXT -- fuer jeden heute gespeicherten
+// Key (Standard-Encoder liefern immer die kanonische Form) ein No-Op, nur eine per ungenutzten
+// Padding-Bits umkodierte Variante wird auf dieselbe kanonische Form zurueckgefuehrt.
+//
+// 11.12.2026 (externer Kritiker -- echter Fund, Parity zu alex-core): hielt bisher das geparste
+// PEM-Label als Teil des gehashten Werts. sameKeyMaterial()/pemKeyBody() vergleichen DER-Bytes
+// label-unabhaengig, dieser Hash war aber label-ABHAENGIG: derselbe Schluessel, nur umgelabelt,
+// ergab einen anderen signer_key_id und las dann untrusted_signer, obwohl sameKeyMaterial() ihn
+// korrekt als identisch erkennt. Jeder in dieser Codebase tatsaechlich ausgestellte Schluessel ist
+// Ed25519/SPKI und wird deshalb immer mit Label "PUBLIC KEY" exportiert -- das Label hier
+// hartcodiert auf "PUBLIC KEY" zu setzen ist fuer jeden heute gespeicherten Schluessel ein No-Op
+// (kein Breaking Change), macht den Hash aber label-unabhaengig.
+function canonicalKeyBodyForHash(pem: string): string {
+  const match = /^-----BEGIN [A-Z0-9 ]+-----([\s\S]*?)-----END [A-Z0-9 ]+-----/.exec(pem.trim());
+  if (!match) return pem.replace(/\r\n/g, "\n");
+  const compactBody = match[1].replace(/\s+/g, "");
+  let canonicalBody = compactBody;
+  if (isStrictBase64(compactBody)) {
+    const der = Buffer.from(compactBody, "base64");
+    if (der.length > 0) canonicalBody = der.toString("base64");
+  }
+  return `-----BEGIN PUBLIC KEY-----\n${canonicalBody}\n-----END PUBLIC KEY-----\n`;
+}
+
 function evidenceSignerKeyId(publicKey: string): string {
-  return `ed25519:${createHash("sha256").update(publicKey).digest("hex")}`;
+  return `ed25519:${createHash("sha256").update(canonicalKeyBodyForHash(publicKey)).digest("hex")}`;
+}
+
+// 27.11.2026 (Robustheits-Fund, Parity zu normalizePem() in alex-core's verify.ts): PEM comparisons
+// below were byte-sensitive -- a PEM file saved with CRLF instead of LF no longer matched the
+// public_key embedded in the bundle (always "\n", since it comes from a JSON string).
+//
+// 30.11.2026 (Staford-Titus, Nachtrag zu PR #51): CRLF->LF allein reichte nicht -- ein sonst
+// identischer Schluessel, nur mit anderer Zeilenumbruch-Breite neu exportiert (z.B. 48 statt 64
+// Spalten), matchte weiterhin nicht, weder im String-Vergleich noch im evidenceSignerKeyId()-Hash.
+// Normalisiert jetzt auf eine kanonische einzeilige Form (Header\nBASE64\nFooter\n) -- entfernt
+// jeden Leerraum aus dem Base64-Koerper vor Vergleich/Hash. Fuer jeden in dieser Codebase
+// tatsaechlich verwendeten Ed25519-Schluessel (44-Byte-DER, ~60 Base64-Zeichen) ist das ein No-Op
+// gegenueber der bisherigen gespeicherten Form -- die passt schon immer in eine Zeile, unabhaengig
+// von der Spaltenbreite. Kein Risiko fuer bestehende signer_key_id-Werte: deren Hash-Basis aendert
+// sich fuer jeden heute gespeicherten/eingebetteten Schluessel nicht.
+function normalizePem(pem: string): string {
+  const match = /^-----BEGIN ([A-Z0-9 ]+)-----([\s\S]*?)-----END \1-----/.exec(pem.trim());
+  if (!match) return pem.replace(/\r\n/g, "\n");
+  const [, label, body] = match;
+  const compactBody = body.replace(/\s+/g, "");
+  return `-----BEGIN ${label}-----\n${compactBody}\n-----END ${label}-----\n`;
+}
+
+// 09.12.2026 (A-075-Nachtrag, externer Kritiker -- echter Fund, Parity zu alex-core): normalizePem()
+// allein vergleicht noch den Base64-TEXT, nicht die dekodierten DER-Bytes -- die letzten 1-2 Base64-
+// Zeichen vor dem Padding tragen ungenutzte Bits, die laut Spec 0 sein muessen, von Decodern aber
+// ignoriert werden. Zwei Base64-Strings koennen sich allein in diesen Bits unterscheiden und trotzdem
+// denselben Schluessel dekodieren -- ein so umkodierter, aber DER-byte-identischer Trust-Anchor-Key
+// wurde von jedem reinen Textvergleich (public_key !== trustedPublicKey bzw.
+// normalizePem(a) !== normalizePem(b)) faelschlich als untrusted_* abgelehnt. pemKeyBody()/
+// sameKeyMaterial() dekodieren stattdessen zu Bytes und vergleichen DIE.
+function pemKeyBody(pem: string): string {
+  const match = /^-----BEGIN [A-Z0-9 ]+-----([\s\S]*?)-----END [A-Z0-9 ]+-----/.exec(pem.trim());
+  const body = match ? match[1] : pem;
+  return body.replace(/\s+/g, "");
+}
+
+function sameKeyMaterial(pemA: string, pemB: string): boolean {
+  try {
+    const bodyA = pemKeyBody(pemA);
+    const bodyB = pemKeyBody(pemB);
+    if (!isStrictBase64(bodyA) || !isStrictBase64(bodyB)) return false;
+    const derA = Buffer.from(bodyA, "base64");
+    const derB = Buffer.from(bodyB, "base64");
+    return derA.length > 0 && derA.equals(derB);
+  } catch {
+    return false;
+  }
 }
 
 function riskRank(riskClass: string | null | undefined): number {
@@ -2553,15 +2707,23 @@ const KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM =
 /** Der example_evidence-Key darf NIE als Haupt-Trust-Anchor (trustedPublicKey) gepinnt werden --
  *  wer das tut, hat sich offensichtlich geirrt (der Key signiert per Definition niemals echte
  *  Evidence). Laeuft VOR jeder Bundle-Pruefung, unabhaengig vom Bundle-Inhalt. */
+// 29.11.2026 (A-043-Nachtrag 2, externer Kritiker -- echter Fund, Parity zu verify.py): byte-exakter
+// Vergleich liess sich durch einen simplen Trailing-Newline-Unterschied in der trustedPublicKey-Datei
+// umgehen (gleicher Schluessel, ein Byte mehr/weniger) -- dieser Check griff dann nicht, der Aufruf
+// fiel durch auf exit 8 statt exit 9. .trim() auf beiden Seiten, weil der PEM-Inhalt selbst nie
+// fuehrendes/folgendes Whitespace enthaelt -- nur Dateiartefakte werden dadurch ignoriert.
+// 09.12.2026 (A-075-Nachtrag, externer Kritiker): .trim() allein deckt weder Zeilenumbruch-Breiten-
+// noch Padding-Bit-Varianten ab -- DER-Vergleich statt Text-Vergleich, s. Kommentar bei
+// sameKeyMaterial()/canonicalKeyBodyForHash() oben.
 function refuseIfExampleEvidenceKeyPinnedAsTrustAnchor(trustedPublicKey: string | undefined): boolean {
   if (trustedPublicKey === undefined) return false;
-  if (trustedPublicKey !== KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM) return false;
+  if (!sameKeyMaterial(trustedPublicKey, KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM)) return false;
   console.error("refusing: the pinned trust anchor is the published example_evidence key (purpose=example_evidence in the trust anchor registry) -- it never signs real evidence and cannot serve as a trust anchor.");
   process.exitCode = 9;
   return true;
 }
 
-export function verifyBundleObject(bundleIn: EvidenceBundle, trustedPublicKey?: string, trustedApprovalPublicKey?: string, exampleEvidencePublicKey?: string): { ok: boolean; reason?: string; verified_claim_ladder?: EvidenceBundle["claim_ladder"]; classification?: "example_evidence_only" } {
+export function verifyBundleObject(bundleIn: EvidenceBundle, trustedPublicKey?: string, trustedApprovalPublicKey?: string, exampleEvidencePublicKey?: string, trustedObserverPublicKey?: string): { ok: boolean; reason?: string; verified_claim_ladder?: EvidenceBundle["claim_ladder"]; classification?: "example_evidence_only" } {
   const bundle = withoutReceiptChainEntry(bundleIn);
   // 26.11.2026 (A-043, Parity zu _verifier.py): example_evidence_only ist bisher nur Typ+Registry-
   // Eintrag, kein tatsaechlicher Verdikt-Pfad -- ein mit dem dedizierten example_evidence-Key
@@ -2578,6 +2740,10 @@ export function verifyBundleObject(bundleIn: EvidenceBundle, trustedPublicKey?: 
   // werden (siehe verifyRfc3161Binding()/crossCheckObserverReceipt()/verifyEpistemicGateBinding()
   // fuer die getrennten Zusatzpruefungen).
   const { signature, public_key, rfc3161_timestamp, approval_attestation, observer_receipt, epistemic_gate, ...payload } = bundle;
+  // 27.11.2026 (Robustheits-Fund, siehe normalizePem() oben): alle PEM-Vergleiche unten laufen
+  // gegen die normalisierte Form, der eingebettete public_key bleibt fuer die Signaturpruefung
+  // (verify() unten) unveraendert -- der ist immer bundle-intern aus JSON, also immer "\n".
+  const normalizedTrustedPublicKey = trustedPublicKey !== undefined ? normalizePem(trustedPublicKey) : undefined;
 
   // 27.11.2026 (A-043, externer Pruefer -- echter Fund, Parity zu alex-core): classification muss
   // VOR jeder schema-spezifischen Pinning-Pruefung feststehen, nicht nur im Legacy-Zweig unten --
@@ -2585,12 +2751,12 @@ export function verifyBundleObject(bundleIn: EvidenceBundle, trustedPublicKey?: 
   // example_evidence-Key signiertes V2-Bundle lief bei Mismatch mit trustedPublicKey hart auf
   // untrusted_signer. Deckt zusaetzlich ab, dass der Aufrufer den example_evidence-Anchor
   // irrtuemlich selbst als trustedPublicKey uebergibt (matcht hier unconditional).
-  // 28.11.2026: der hartcodierte Konstanten-Key gilt IMMER zusaetzlich zum optionalen
-  // --example-evidence-key-Flag -- kein Flag mehr noetig, siehe
-  // KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM-Kommentar oben.
+  // 09.12.2026 (A-075/A-077-Nachtrag, externer Kritiker): DER-Vergleich statt Text-Vergleich -- eine
+  // per Padding-Bits umkodierte Variante des example_evidence-Keys matchte sonst nicht und lief als
+  // "echt" durch, s. Kommentar bei sameKeyMaterial()/canonicalKeyBodyForHash() oben.
   const classification: "example_evidence_only" | undefined =
-    public_key === KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM
-    || (exampleEvidencePublicKey !== undefined && public_key === exampleEvidencePublicKey)
+    sameKeyMaterial(public_key, KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM)
+    || (exampleEvidencePublicKey !== undefined && sameKeyMaterial(public_key, exampleEvidencePublicKey))
       ? "example_evidence_only" : undefined;
 
   // Fail-closed: siehe Kommentar bei DEVTASK_V2_SCHEMA_VERSIONS oben.
@@ -2611,14 +2777,16 @@ export function verifyBundleObject(bundleIn: EvidenceBundle, trustedPublicKey?: 
   }
   if (isDevTaskV2Schema(bundle.schema_version)) {
     if (!trustedPublicKey) return { ok: false, reason: "missing_trust_anchor" };
-    if (public_key !== trustedPublicKey || bundle.signer_key_id !== evidenceSignerKeyId(trustedPublicKey)) {
+    // 09.12.2026 (A-075/A-077-Nachtrag, externer Kritiker): DER-Vergleich statt Text-Vergleich, s.
+    // Kommentar bei sameKeyMaterial()/canonicalKeyBodyForHash() oben.
+    if (!sameKeyMaterial(public_key, normalizedTrustedPublicKey!) || bundle.signer_key_id !== evidenceSignerKeyId(normalizedTrustedPublicKey!)) {
       // 27.11.2026 (A-043, siehe Kommentar bei der classification-Herleitung oben): vorher hart
       // untrusted_signer, OHNE Ruecksicht auf eine bereits erkannte example_evidence_only-
       // Klassifikation -- der DevTask-V2-Pfad hatte dadurch GAR KEINEN Klassifikations-Ausweg.
       if (!classification) return { ok: false, reason: "untrusted_signer" };
     }
     if (!bundle.controller_evidence) return { ok: false, reason: "missing_controller_evidence" };
-  } else if (trustedPublicKey !== undefined && public_key !== trustedPublicKey && !classification) {
+  } else if (trustedPublicKey !== undefined && !sameKeyMaterial(public_key, normalizedTrustedPublicKey!) && !classification) {
     // 06.11.2026 (real finding via the public Evidence-Forgery Challenge, verdict:"valid" for a
     // self-signed bundle WITHOUT schema_version): the branch above only checks trustedPublicKey
     // when schema_version is in DEVTASK_V2_SCHEMA_VERSIONS. If schema_version is missing or an
@@ -2656,13 +2824,16 @@ export function verifyBundleObject(bundleIn: EvidenceBundle, trustedPublicKey?: 
     if (!approval_attestation) return { ok: false, reason: "missing_approval_attestation" };
     if (!trustedApprovalPublicKey) return { ok: false, reason: "missing_approval_trust_anchor" };
     const { signature: approvalSignature, public_key: approvalPublicKey, signer_key_id, ...approvalPayload } = approval_attestation;
+    const normalizedTrustedApprovalPublicKey = normalizePem(trustedApprovalPublicKey);
     // 06.09.2026 (identischer Fix wie evidenceBundle.server.ts, live gefunden beim Bau der
     // Proof-Policy-Gate-Tests, Punkt 3): observer_receipt wird in der Produktions-Pipeline IMMER
     // erst NACH attachApprovalAttestation() angehaengt -- bundle_sha256 wurde ohne dieses Feld
     // berechnet. Ohne den Ausschluss haette jedes COMPLETED, freigegebene UND vom Observer
     // bezeugte Bundle hier faelschlich "approval_bundle_hash_mismatch" geliefert.
     const { approval_attestation: _ignored, observer_receipt: _observerReceiptIgnored, epistemic_gate: _epistemicGateIgnored, ...bundleWithoutApproval } = bundle;
-    if (approvalPublicKey !== trustedApprovalPublicKey || signer_key_id !== evidenceSignerKeyId(trustedApprovalPublicKey)) return { ok: false, reason: "untrusted_approval_signer" };
+    // 09.12.2026 (A-075/A-078-Nachtrag, externer Kritiker): DER-Byte-Vergleich statt PEM-Text/Hash-
+    // Text-Vergleich, s. Kommentar bei sameKeyMaterial()/canonicalKeyBodyForHash() oben.
+    if (!sameKeyMaterial(approvalPublicKey, normalizedTrustedApprovalPublicKey) || signer_key_id !== evidenceSignerKeyId(normalizedTrustedApprovalPublicKey)) return { ok: false, reason: "untrusted_approval_signer" };
     if (approvalPayload.bundle_sha256 !== sha256(JSON.stringify(bundleWithoutApproval))) return { ok: false, reason: "approval_bundle_hash_mismatch" };
     if (!verify(null, Buffer.from(JSON.stringify(approvalPayload)), approvalPublicKey, Buffer.from(approvalSignature, "base64"))) return { ok: false, reason: "invalid_approval_signature" };
   }
@@ -2758,6 +2929,17 @@ export function verifyBundleObject(bundleIn: EvidenceBundle, trustedPublicKey?: 
           reason: `trace_outcome_mismatch:declared=${bundle.outcome}:derived=${derivedOutcome}`,
         };
       }
+    }
+  }
+
+  // Offline-verifiable observer signature (Nov 2026): additive to the existing fail-closed live
+  // check (crossCheckObserverReceipt(), needs network) -- not a replacement for it. A missing
+  // signature (any bundle from before the observer started signing receipts) deliberately stays
+  // prior behavior, not a fail; a PRESENT but wrong/tampered signature is rejected explicitly.
+  if (bundle.observer_receipt?.signature !== undefined) {
+    const observerSignatureCheck = verifyObserverReceiptSignatureOffline(bundle, trustedObserverPublicKey);
+    if (!observerSignatureCheck.ok && observerSignatureCheck.reason === "observer_signature_invalid") {
+      return { ok: false, reason: "observer_signature_invalid" };
     }
   }
 
@@ -3245,7 +3427,10 @@ async function checkPreCutoffGrandfatheredAllowlist(contentHash: string): Promis
   const trustedApprovalPublicKey = approvalConsensus.agreed_public_key_pem;
   if (!trustedApprovalPublicKey) return { ok: false, reason: "grandfathered_allowlist_missing_approval_trust_anchor" };
   const { signature: approvalSignature, public_key: approvalPublicKey, signer_key_id, ...approvalPayload } = attestation;
-  if (approvalPublicKey !== trustedApprovalPublicKey || signer_key_id !== evidenceSignerKeyId(trustedApprovalPublicKey)) {
+  const normalizedTrustedApprovalPublicKey = normalizePem(trustedApprovalPublicKey);
+  // 09.12.2026 (A-075/A-078-Nachtrag, externer Kritiker): DER-Byte-Vergleich statt PEM-Text/Hash-
+  // Text-Vergleich, s. Kommentar bei sameKeyMaterial()/canonicalKeyBodyForHash() oben.
+  if (!sameKeyMaterial(approvalPublicKey, normalizedTrustedApprovalPublicKey) || signer_key_id !== evidenceSignerKeyId(normalizedTrustedApprovalPublicKey)) {
     return { ok: false, reason: "grandfathered_allowlist_untrusted_approval_signer" };
   }
   if (approvalPayload.allowlist_sha256 !== sha256(JSON.stringify(allowlistWithoutApproval))) {
@@ -3802,7 +3987,11 @@ async function main() {
     return;
   }
 
-  const result = verifyBundleObject(bundle, trustedPublicKey, trustedApprovalPublicKey, exampleEvidencePublicKey);
+  // Same lightweight env-var pinning as getObserverSigningPublicKey() in alex-core's server
+  // adapter (adapters/observerRelay.server.ts) -- alex-core does not generate/rotate this key
+  // itself, it is only pinned here.
+  const trustedObserverPublicKey = process.env.OBSERVER_SIGNING_PUBLIC_KEY_PEM;
+  const result = verifyBundleObject(bundle, trustedPublicKey, trustedApprovalPublicKey, exampleEvidencePublicKey, trustedObserverPublicKey);
   const reading = buildCustomerReadingViewDe(bundle, trustedPublicKey, trustedApprovalPublicKey);
   if (reading.integrity === "checked") {
     for (const section of reading.sections) {
@@ -4035,7 +4224,10 @@ async function main() {
   }
 
   console.log("");
-  console.log(JSON.stringify({ signed_claim_ladder: bundle.claim_ladder, verified_claim_ladder: verifiedClaimLadder, verified_negative_claim_strengths: effectiveNegativeClaimStrengths(bundle, checks), checks, proof_policy: proofPolicyResult }, null, 2));
+  // 29.11.2026 (A-043-Nachtrag 2, externer Kritiker -- echter Fund, Parity zu verify.py): eigenes
+  // "classification"-Feld, damit ein Aufrufer, der nur stdout-JSON parst (nicht stderr/Exit-Code),
+  // example_evidence_only von echtem verified unterscheiden kann.
+  console.log(JSON.stringify({ classification: result.classification ?? null, signed_claim_ladder: bundle.claim_ladder, verified_claim_ladder: verifiedClaimLadder, verified_negative_claim_strengths: effectiveNegativeClaimStrengths(bundle, checks), checks, proof_policy: proofPolicyResult }, null, 2));
 
   if (proofPolicyResult && !proofPolicyResult.allowed) {
     process.exitCode = 6;
