@@ -90,8 +90,78 @@ def sha256_text(value: str) -> str:
     return sha256_bytes(value.encode("utf-8"))
 
 
+# 09.12.2026 (A-078-Nachtrag, externer Kritiker -- echter Fund, Parity zu alex-core): hasht NICHT
+# die rohen DER-Bytes (das aendert die Hash-BASIS fuer JEDEN jemals ausgestellten key_id-Wert, ein
+# bereits einmal in alex-core probierter und zurueckgerollter Breaking-Change-Ansatz), sondern den
+# per Base64-Decode->Encode-Roundtrip kanonisierten PEM-TEXT -- fuer jeden heute gespeicherten
+# Schluessel (Standard-Encoder liefern immer die kanonische Form) ein No-Op, nur eine per
+# ungenutzten Padding-Bits umkodierte Variante wird auf dieselbe kanonische Form zurueckgefuehrt.
+_PEM_BLOCK = re.compile(r"-----BEGIN ([A-Z0-9 ]+)-----(.*?)-----END \1-----", re.S)
+
+
+# 11.12.2026 (externer Kritiker -- echter Fund, Parity zu alex-core): validate=False ignoriert
+# ungueltige Zeichen im Koerper stillschweigend (ein Stoerzeichen ergibt dieselben Bytes wie ohne),
+# waehrend ein echter PEM-Loader (cryptography/OpenSSL) dasselbe PEM ablehnt. validate=True wirft
+# bei ungueltigen Zeichen, der except-Fallback greift dann wie bisher.
+def _canonical_key_body_for_hash(pem: str) -> str:
+    match = _PEM_BLOCK.match(pem.strip())
+    if not match:
+        return pem.replace("\r\n", "\n")
+    body = match.group(2)
+    compact_body = re.sub(r"\s+", "", body)
+    try:
+        canonical_body = base64.b64encode(base64.b64decode(compact_body, validate=True)).decode("ascii")
+        if not canonical_body:
+            canonical_body = compact_body
+    except Exception:
+        canonical_body = compact_body
+    return f"-----BEGIN PUBLIC KEY-----\n{canonical_body}\n-----END PUBLIC KEY-----\n"
+
+
 def key_id(pem: str) -> str:
-    return "ed25519:" + sha256_text(pem)
+    return "ed25519:" + sha256_text(_canonical_key_body_for_hash(pem))
+
+
+# 27.11.2026 (Robustheits-Fund, Parity zu normalize_pem() in alex-core's _verifier.py): PEM
+# comparisons below were byte-sensitive -- a PEM file saved with CRLF instead of LF no longer
+# matched the public_key embedded in the bundle (always "\n", since it comes from a JSON string).
+#
+# 30.11.2026 (Staford-Titus, Nachtrag zu PR #51): CRLF->LF allein reichte nicht -- ein sonst
+# identischer Schluessel, nur mit anderer Zeilenumbruch-Breite neu exportiert (z.B. 48 statt 64
+# Spalten), matchte weiterhin nicht, weder im String-Vergleich noch im key_id()-Hash. Normalisiert
+# jetzt auf eine kanonische einzeilige Form (Header\nBASE64\nFooter\n) -- entfernt jeden Leerraum
+# aus dem Base64-Koerper, bevor verglichen/gehasht wird. Fuer jeden in dieser Codebase tatsaechlich
+# verwendeten Ed25519-Schluessel (44-Byte-DER, ~60 Base64-Zeichen) ist das ein No-Op gegenueber der
+# bisherigen gespeicherten Form -- die passt schon immer in eine Zeile, unabhaengig von der
+# Spaltenbreite. Kein Risiko fuer bestehende signer_key_id-Werte: deren Hash-Basis aendert sich fuer
+# jeden heute gespeicherten/eingebetteten Schluessel nicht.
+def normalize_pem(pem: str) -> str:
+    match = _PEM_BLOCK.match(pem.strip())
+    if not match:
+        return pem.replace("\r\n", "\n")
+    label, body = match.group(1), match.group(2)
+    compact_body = re.sub(r"\s+", "", body)
+    return f"-----BEGIN {label}-----\n{compact_body}\n-----END {label}-----\n"
+
+
+# 09.12.2026 (A-075-Nachtrag, externer Kritiker -- echter Fund, Parity zu alex-core): normalize_pem()
+# allein vergleicht noch den Base64-TEXT, nicht die dekodierten DER-Bytes -- die letzten 1-2 Base64-
+# Zeichen vor dem Padding tragen ungenutzte Bits, die laut Spec 0 sein muessen, von Decodern aber
+# ignoriert werden. pem_key_body()/same_key_material() dekodieren stattdessen zu Bytes und
+# vergleichen DIE.
+def _pem_key_body(pem: str) -> str:
+    match = re.match(r"-----BEGIN [A-Z0-9 ]+-----(.*?)-----END [A-Z0-9 ]+-----", pem.strip(), re.S)
+    body = match.group(1) if match else pem
+    return re.sub(r"\s+", "", body)
+
+
+def same_key_material(pem_a: str, pem_b: str) -> bool:
+    try:
+        der_a = base64.b64decode(_pem_key_body(pem_a), validate=True)
+        der_b = base64.b64decode(_pem_key_body(pem_b), validate=True)
+        return len(der_a) > 0 and der_a == der_b
+    except Exception:
+        return False
 
 
 # 06.11.2026 (externe Kritik): verify.ts prueft bundle.approval_attestation_required nur per JS-
@@ -309,6 +379,36 @@ def verify_rfc3161_binding(bundle: dict[str, Any]) -> tuple[bool, str | None]:
     }
     if sha256_bytes(compact(payload)) != timestamp.get("timestamped_sha256"):
         return False, "timestamp_hash_mismatch"
+    return True, None
+
+
+# Offline-verifiable observer signature (Nov 2026): mirrors verify_observer_receipt_signature_
+# offline() in the alex-core internal TypeScript verifier / server adapter -- same semantics, no
+# shared import. bundle_sha256 is recomputed with compact() (insertion order, no key sorting) from
+# the bundle, never taken from the receipt -- same unsorted JSON.stringify() form both TS
+# counterparts use. The Ed25519 signature itself is over the CANONICAL (sorted) form of the
+# signature payload (canonical_evidence_bytes()) -- signer and verifier must be byte-identical here.
+def verify_observer_receipt_signature_offline(bundle: dict[str, Any], observer_key: str | None = None) -> tuple[bool, str | None]:
+    receipt = bundle.get("observer_receipt")
+    if not isinstance(receipt, dict):
+        return False, "not_applicable_no_observer_receipt"
+    signature = receipt.get("signature")
+    if not signature:
+        return False, "signature_missing"
+    if not observer_key:
+        return False, "no_observer_signing_public_key_pinned"
+    without_receipt = {
+        key: value for key, value in bundle.items()
+        if key not in ("observer_receipt", "epistemic_gate", "receipt_chain_entry")
+    }
+    payload = {
+        "schema_version": "observer-signature@1.0", "entry_type": "bundle_attestation@1.0",
+        "bundle_id": bundle.get("bundle_id"), "run_id": bundle.get("run_id"),
+        "leaf_index": receipt.get("leaf_index"), "received_at": receipt.get("received_at"),
+        "bundle_sha256": sha256_bytes(compact(without_receipt)),
+    }
+    if not openssl_verify(observer_key, canonical_evidence_bytes(payload), str(signature)):
+        return False, "observer_signature_invalid"
     return True, None
 
 
@@ -1004,7 +1104,43 @@ def build_customer_summary_de(input_: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def verify(bundle: dict[str, Any], trusted_key: str | None = None, approval_key: str | None = None) -> tuple[bool, str]:
+# 28.11.2026 (A-043-Nachtrag, externer Kritiker -- echter Fund, Parity zu alex-core): bislang hing
+# die example_evidence_only-Klassifikation vollstaendig vom --example-evidence-key-Flag ab -- ohne
+# das Flag sah ein mit diesem Key signiertes Bundle wie normale VERIFIED-Evidence aus (identisches
+# stdout, exit 0, leeres stderr). Dieser Schluessel ist aber eine feste Konstante OHNE Rotation
+# (identischer Wert wie EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM im Alex-Monorepo,
+# evidence/mrtb/evidenceBundle.server.ts, docs/ASSUMPTIONS.md A-043/A-052) -- braucht deshalb kein
+# Flag mehr.
+KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM = (
+    "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEATqY8KmBhobaGG59HQXIYWa29WKcaedX+5sjgxsgXu4M=\n-----END PUBLIC KEY-----\n"
+)
+
+
+# 29.11.2026 (A-043-Nachtrag 2, externer Kritiker -- echter Fund): byte-exakter Vergleich liess
+# sich durch einen simplen Trailing-Newline-Unterschied in der --trusted-key-Datei umgehen (gleicher
+# Schluessel, ein Byte mehr/weniger) -- refuses_example_evidence_key_as_trust_anchor() griff dann
+# nicht, der Aufruf fiel durch auf den normalen exit-8-Klassifikationspfad statt auf exit 9. .strip()
+# auf beiden Seiten, weil der PEM-Inhalt selbst nie fuehrendes/folgendes Whitespace enthaelt -- nur
+# Dateiartefakte wie ein Editor-Trailing-Newline werden dadurch ignoriert, kein Teil des eigentlichen
+# Schluessels.
+# 09.12.2026 (A-075-Nachtrag, externer Kritiker): .strip() allein deckt weder Zeilenumbruch-
+# Breiten- noch Padding-Bit-Varianten ab -- DER-Vergleich statt Text-Vergleich, s. Kommentar bei
+# same_key_material()/_canonical_key_body_for_hash() oben.
+def refuses_example_evidence_key_as_trust_anchor(trusted_key: str | None) -> bool:
+    if trusted_key is None:
+        return False
+    return same_key_material(trusted_key, KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM)
+
+
+def verify(bundle: dict[str, Any], trusted_key: str | None = None, approval_key: str | None = None,
+           example_evidence_key: str | None = None, observer_key: str | None = None) -> tuple[bool, str]:
+    # 26.11.2026 (A-043, Parity zu verifyBundleObject() in verify.ts): example_evidence_key ist rein
+    # additiv und NIE live aus der Registry geholt (dieser Verifier macht nie einen frischen
+    # Netzwerkaufruf) -- muss als lokale PEM-Datei uebergeben werden. Klassifiziert ein mit dem
+    # dedizierten example_evidence-Key signiertes Bundle als "verified:example_evidence_only" statt
+    # untrusted_signer oder einem nicht unterscheidbaren blossen "verified".
+    # Wird unten erst nach `embedded` tatsaechlich gesetzt.
+    classification: str | None = None
     # 06.11.2026 (externe Kritik, GitHub-Issue #10): receipt_chain_entry (ADR 06 / vNext 4.12)
     # haengt als AEUSSERSTE Schicht an und war nie Teil der signierten Nutzlast -- fehlte hier
     # bisher komplett, identisch zu withoutReceiptChainEntry() in verify.ts. Ohne diesen Strip
@@ -1045,10 +1181,30 @@ def verify(bundle: dict[str, Any], trusted_key: str | None = None, approval_key:
     if shutil.which("openssl") is None:
         return False, "openssl_unavailable"
     embedded = bundle.get("public_key")
+    # 27.11.2026 (Robustheits-Fund, siehe normalize_pem() oben): alle PEM-Vergleiche unten laufen
+    # gegen die normalisierte Form, embedded selbst bleibt fuer die Signaturpruefung unveraendert.
+    normalized_trusted_key = normalize_pem(trusted_key) if trusted_key is not None else None
+    # 27.11.2026 (A-043, externer Pruefer -- echter Fund, Parity zu verifyBundleObject() in
+    # verify.ts): classification muss VOR jeder schema-spezifischen Pinning-Pruefung feststehen,
+    # nicht nur im Legacy-elif unten -- der is_v2-Zweig hatte vorher GAR KEINEN Klassifikations-
+    # Ausweg, ein mit dem example_evidence-Key signiertes V2-Bundle lief bei Mismatch hart auf
+    # untrusted_signer. Deckt zusaetzlich ab, dass der Aufrufer den example_evidence-Anchor
+    # irrtuemlich selbst als trusted_key uebergibt (matcht hier unconditional).
+    # 28.11.2026: der hartcodierte Konstanten-Key gilt IMMER zusaetzlich zum optionalen
+    # --example-evidence-key-Flag -- kein Flag mehr noetig, siehe
+    # KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM-Kommentar oben.
+    # 09.12.2026 (A-075/A-077-Nachtrag, externer Kritiker): DER-Vergleich statt Text-Vergleich, s.
+    # Kommentar bei same_key_material()/_canonical_key_body_for_hash() oben.
+    if isinstance(embedded, str) and (
+        same_key_material(embedded, KNOWN_EXAMPLE_EVIDENCE_PUBLIC_KEY_PEM)
+        or (example_evidence_key is not None and same_key_material(embedded, example_evidence_key))
+    ):
+        classification = "example_evidence_only"
     if is_v2:
-        if embedded != trusted_key or bundle.get("signer_key_id") != key_id(trusted_key):
-            return False, "untrusted_signer"
-    elif trusted_key is not None and embedded != trusted_key:
+        if not isinstance(embedded, str) or trusted_key is None or not same_key_material(embedded, trusted_key) or bundle.get("signer_key_id") != key_id(normalized_trusted_key):
+            if classification is None:
+                return False, "untrusted_signer"
+    elif trusted_key is not None and (not isinstance(embedded, str) or not same_key_material(embedded, trusted_key)) and classification is None:
         # 06.11.2026 (Issue #9, Parity zu verifyBundleObject(), identisches Muster wie der
         # Issue-#2/#3-Fix): Legacy-Signaturpfad -- nur gepinnt, wenn trusted_key ueberhaupt
         # uebergeben wurde. Ein Aufruf OHNE trusted_key (None) bleibt unveraendert.
@@ -1156,7 +1312,11 @@ def verify(bundle: dict[str, Any], trusted_key: str | None = None, approval_key:
             return False, "missing_approval_attestation"
         if not approval_key:
             return False, "missing_approval_trust_anchor"
-        if attestation.get("public_key") != approval_key or attestation.get("signer_key_id") != key_id(approval_key):
+        normalized_approval_key = normalize_pem(approval_key)
+        attestation_public_key = attestation.get("public_key")
+        # 09.12.2026 (A-075/A-078-Nachtrag, externer Kritiker): DER-Byte-Vergleich statt PEM-Text/
+        # Hash-Text-Vergleich, s. Kommentar bei same_key_material()/_canonical_key_body_for_hash() oben.
+        if not isinstance(attestation_public_key, str) or not same_key_material(attestation_public_key, normalized_approval_key) or attestation.get("signer_key_id") != key_id(normalized_approval_key):
             return False, "untrusted_approval_signer"
         approval_payload = {key: value for key, value in attestation.items() if key not in ("signature", "public_key", "signer_key_id")}
         if not openssl_verify(approval_key, compact(approval_payload), str(attestation.get("signature", ""))):
@@ -1168,13 +1328,22 @@ def verify(bundle: dict[str, Any], trusted_key: str | None = None, approval_key:
         without_approval = {key: value for key, value in bundle.items() if key not in ("approval_attestation", "observer_receipt", "epistemic_gate")}
         if attestation.get("bundle_sha256") != sha256_bytes(compact(without_approval)):
             return False, "approval_scope_mismatch"
+    # Offline-verifiable observer signature (Nov 2026, Parity zu verifyBundleObject() in
+    # verify.ts): additiv zur bestehenden fail-closed Live-Pruefung (die dieser Offline-Verifier
+    # gar nicht ausfuehrt) -- fehlende Signatur bleibt Altverhalten, eine VORHANDENE aber falsche/
+    # manipulierte Signatur lehnt verify() hier explizit ab.
+    observer_receipt = bundle.get("observer_receipt")
+    if isinstance(observer_receipt, dict) and observer_receipt.get("signature") is not None:
+        observer_ok, observer_reason = verify_observer_receipt_signature_offline(bundle, observer_key)
+        if not observer_ok and observer_reason == "observer_signature_invalid":
+            return False, "observer_signature_invalid"
     # 06.11.2026 (Issue #9): fuer is_v2 ist dies bereits weiter oben erzwungen (frueher Return bei
     # Nicht-"verified"); fuer den Legacy-/memory.*-Pfad ist dies der einzige Ort, der outcome
     # unbedingt gegen "verified" prueft -- Parity zu `if (bundle.outcome !== "verified")` am Ende
     # von verifyBundleObject() in verify.ts.
     if bundle.get("outcome") != "verified":
         return False, f"non_verified_outcome:{bundle.get('outcome')}"
-    return True, "verified"
+    return True, f"verified:{classification}" if classification else "verified"
 
 
 # 26.09.2026 (Iman/EMILIA-Protocol, SCITT-Mailingliste): Python-Parity zu
@@ -1191,7 +1360,9 @@ def verify_epistemic_gate_binding(bundle: dict[str, Any], trusted_key: str) -> t
     if not attestation:
         return False, "epistemic_gate_not_attached"
     public_key = attestation.get("public_key")
-    if public_key != trusted_key or attestation.get("signer_key_id") != key_id(trusted_key):
+    # 09.12.2026 (A-075/A-078-Nachtrag, externer Kritiker): DER-Byte-Vergleich statt PEM-Text/Hash-
+    # Text-Vergleich, s. Kommentar bei same_key_material()/_canonical_key_body_for_hash() oben.
+    if not isinstance(public_key, str) or not same_key_material(public_key, trusted_key) or attestation.get("signer_key_id") != key_id(trusted_key):
         return False, "untrusted_epistemic_gate_signer"
     without_gate = {key: value for key, value in bundle.items() if key != "epistemic_gate"}
     if attestation.get("bundle_sha256") != sha256_bytes(compact(without_gate)):
@@ -1250,7 +1421,9 @@ def verify_agent_passport_card_v1(artifact: dict[str, Any], trusted_key: str) ->
     == canonicalEvidenceJson fuer JSON-geparste Daten (kein undefined) -> canonical_evidence_bytes."""
     if artifact.get("schema_version") != "agent-passport-card@1.0":
         return False, "unsupported_schema_version"
-    if artifact.get("public_key") != trusted_key or artifact.get("signer_key_id") != key_id(trusted_key):
+    # 09.12.2026 (A-075/A-078-Nachtrag, externer Kritiker): DER-Byte-Vergleich statt PEM-Text/Hash-
+    # Text-Vergleich, s. Kommentar bei same_key_material()/_canonical_key_body_for_hash() oben.
+    if not isinstance(artifact.get("public_key"), str) or not same_key_material(artifact.get("public_key"), trusted_key) or artifact.get("signer_key_id") != key_id(trusted_key):
         return False, "untrusted_signer"
     passport = artifact.get("passport") if isinstance(artifact.get("passport"), dict) else {}
     identity = sha256_bytes(canonical_evidence_bytes({
@@ -1292,7 +1465,9 @@ def verify_agent_passport_history_v1(bundle: dict[str, Any], trusted_key: str) -
     Eintrag, Sequenz 0 = Genesis, luecken-/sprungfrei) + Export-Signatur ueber die gesamte Kette."""
     if bundle.get("schema_version") != "agent-passport-history@1.0":
         return False, "unsupported_schema_version"
-    if bundle.get("public_key") != trusted_key:
+    # 09.12.2026 (A-075-Nachtrag, externer Kritiker): DER-Byte-Vergleich statt PEM-Text-Vergleich,
+    # s. Kommentar bei same_key_material()/_canonical_key_body_for_hash() oben.
+    if not isinstance(bundle.get("public_key"), str) or not same_key_material(bundle.get("public_key"), trusted_key):
         return False, "untrusted_signer"
     expected_prev = PASSPORT_HISTORY_GENESIS_HASH
     entries = bundle.get("entries") if isinstance(bundle.get("entries"), list) else []
@@ -1319,7 +1494,9 @@ def verify_challenge_response_artifact_v1(artifact: dict[str, Any], trusted_key:
     ueber die gesamte Nutzlast (ohne signer_key_id/public_key/signature)."""
     if artifact.get("schema_version") != "challenge-response@1.0":
         return False, "unsupported_schema_version"
-    if artifact.get("public_key") != trusted_key or artifact.get("signer_key_id") != key_id(trusted_key):
+    # 09.12.2026 (A-075/A-078-Nachtrag, externer Kritiker): DER-Byte-Vergleich statt PEM-Text/Hash-
+    # Text-Vergleich, s. Kommentar bei same_key_material()/_canonical_key_body_for_hash() oben.
+    if not isinstance(artifact.get("public_key"), str) or not same_key_material(artifact.get("public_key"), trusted_key) or artifact.get("signer_key_id") != key_id(trusted_key):
         return False, "untrusted_signer"
     superseding = artifact.get("superseding_receipt", _MISSING)
     has_superseding = superseding is not None  # JS `!== null`: undefined(absent)->True, null->False
@@ -1412,7 +1589,9 @@ def verify_php_exposure_evidence_artifact_v1(artifact: dict[str, Any], trusted_k
     Hash-Selbstkonsistenz -> assessment-Neuberechnung aus raw_evidence -> zuletzt Ed25519-Signatur."""
     if artifact.get("schema_version") != "php-exposure-evidence@1.0":
         return False, "unsupported_schema_version"
-    if artifact.get("public_key") != trusted_key or artifact.get("signer_key_id") != key_id(trusted_key):
+    # 09.12.2026 (A-075/A-078-Nachtrag, externer Kritiker): DER-Byte-Vergleich statt PEM-Text/Hash-
+    # Text-Vergleich, s. Kommentar bei same_key_material()/_canonical_key_body_for_hash() oben.
+    if not isinstance(artifact.get("public_key"), str) or not same_key_material(artifact.get("public_key"), trusted_key) or artifact.get("signer_key_id") != key_id(trusted_key):
         return False, "untrusted_signer"
     raw = artifact.get("raw_evidence") if isinstance(artifact.get("raw_evidence"), dict) else {}
     note = raw.get("distro_changelog_note")
@@ -1594,7 +1773,11 @@ def verify_verifier_binding_manifest_v1(manifest: dict[str, Any], bundle: dict[s
     if attestation:
         if not approval_key:
             return False, "missing_approval_trust_anchor"
-        if attestation.get("public_key") != approval_key or attestation.get("signer_key_id") != key_id(approval_key):
+        normalized_approval_key = normalize_pem(approval_key)
+        attestation_public_key = attestation.get("public_key")
+        # 09.12.2026 (A-075/A-078-Nachtrag, externer Kritiker): DER-Byte-Vergleich statt PEM-Text/
+        # Hash-Text-Vergleich, s. Kommentar bei same_key_material()/_canonical_key_body_for_hash() oben.
+        if not isinstance(attestation_public_key, str) or not same_key_material(attestation_public_key, normalized_approval_key) or attestation.get("signer_key_id") != key_id(normalized_approval_key):
             return False, "untrusted_approval_signer"
         approval_payload = {key: value for key, value in attestation.items() if key not in ("signature", "public_key", "signer_key_id")}
         if not openssl_verify(approval_key, compact(approval_payload), str(attestation.get("signature", ""))):
@@ -1646,6 +1829,9 @@ def _run_manifest_subcommand(argv: list[str]) -> int:
         bundle = json.load(handle)
     with open(args.trusted_key, encoding="utf-8") as handle:
         trusted_key = handle.read()
+    if refuses_example_evidence_key_as_trust_anchor(trusted_key):
+        print("refusing: the pinned trust anchor is the published example_evidence key (purpose=example_evidence in the trust anchor registry) -- it never signs real evidence and cannot serve as a trust anchor.", file=sys.stderr)
+        return 9
     approval_key = None
     if args.approval_key:
         with open(args.approval_key, encoding="utf-8") as handle:
@@ -1682,6 +1868,9 @@ def main() -> int:
     parser.add_argument("trusted_key", nargs="?")
     parser.add_argument("approval_key", nargs="?")
     parser.add_argument("--policy", help="Pfad zu einer Proof-Policy-Datei (spec/policies/*.json) -- optionales Gate nach erfolgreicher Verifikation.")
+    # 26.11.2026 (A-043): identisches Muster wie trusted_key/approval_key -- lokale PEM-Datei, kein
+    # Netzwerkabruf. purpose=example_evidence in trust_anchor_registry.keys[].
+    parser.add_argument("--example-evidence-key", help="Pfad zum oeffentlichen Schluessel des example_evidence-Trust-Ankers (purpose=example_evidence in trust_anchor_registry.keys[]) -- klassifiziert ein damit signiertes Bundle als example_evidence_only statt untrusted_signer, aendert nie das Haupt-Pinning gegen trusted_key.")
     args = parser.parse_args()
     try:
         with open(args.bundle, encoding="utf-8") as handle:
@@ -1690,6 +1879,13 @@ def main() -> int:
         if args.trusted_key:
             with open(args.trusted_key, encoding="utf-8") as handle:
                 trusted = handle.read()
+        if refuses_example_evidence_key_as_trust_anchor(trusted):
+            print("refusing: the pinned trust anchor is the published example_evidence key (purpose=example_evidence in the trust anchor registry) -- it never signs real evidence and cannot serve as a trust anchor.", file=sys.stderr)
+            return 9
+        example_evidence_key = None
+        if args.example_evidence_key:
+            with open(args.example_evidence_key, encoding="utf-8") as handle:
+                example_evidence_key = handle.read()
         # CLI-Dispatch nach schema_version (Spiegel zu main() in verify.ts): Hilfsartefakte laufen
         # ueber ihren eigenen Verifier, Evidence-Bundles fallen in den verify()-Pfad unten.
         schema = bundle.get("schema_version")
@@ -1744,7 +1940,10 @@ def main() -> int:
         if args.approval_key:
             with open(args.approval_key, encoding="utf-8") as handle:
                 approval = handle.read()
-        ok, reason = verify(bundle, trusted, approval)
+        # Same lightweight env-var pinning as getObserverSigningPublicKey() in alex-core's server
+        # adapter and main() in verify.ts -- alex-core does not generate/rotate this key itself.
+        observer_key = os.environ.get("OBSERVER_SIGNING_PUBLIC_KEY_PEM")
+        ok, reason = verify(bundle, trusted, approval, example_evidence_key, observer_key)
         # 07.11.2026 (externe Kritik, AWM-Sketch-Review): ohne trusted_key prueft der
         # Legacy-/Nicht-V2-Pfad die Signatur NUR gegen den im Bundle selbst eingebetteten
         # public_key -- wer sein eigenes Keypair erzeugt, ein Event aendert und das Bundle
@@ -1761,6 +1960,14 @@ def main() -> int:
         print("VERIFIED" if ok else f"REJECTED: {reason}")
         if not ok:
             return 2
+        # 27.11.2026 (Mirror-Sync-Nachtrag zu A-043/Exit-7): exit 7 ist in diesem oeffentlichen CLI
+        # bereits fuer den SELF-CONSISTENT-ONLY-Pfad (kein trusted_key) belegt (siehe oben) -- hier
+        # exit 8, damit stderr nicht das einzige Unterscheidungsmerkmal fuer example_evidence_only
+        # bleibt (Parity-Absicht wie im privaten _verifier.py, dort frei exit 7).
+        exit_code = 0
+        if reason == "verified:example_evidence_only":
+            exit_code = 8
+            print("WARNUNG: EXAMPLE EVIDENCE ONLY -- signiert mit dem dedizierten example_evidence-Trust-Anchor-Key (oeffentliche Demo-/Beispiel-Bundles), NICHT mit dem echten evidence_package-Key. Keine echte Evidence.", file=sys.stderr)
         checks = {"signature": "ok", "hash_chain": "ok"}
         timestamp = bundle.get("rfc3161_timestamp")
         if isinstance(timestamp, dict):
@@ -1781,7 +1988,12 @@ def main() -> int:
             checks["webauthn_assertion"] = "ok" if webauthn_ok else (webauthn_reason or "failed")
         else:
             checks["webauthn_assertion"] = "not_applicable_no_webauthn_assertion"
-        print(json.dumps({"checks": checks}, indent=2))
+        # 29.11.2026 (A-043-Nachtrag 2, externer Kritiker -- echter Fund, Parity zu verify.ts):
+        # stdout-JSON hatte kein eigenes Feld fuer die Klassifikation -- wer nur stdout parst (nicht
+        # stderr/Exit-Code), sah example_evidence_only und echtes verified identisch. "reason" ist
+        # hier "verified"/"verified:example_evidence_only", daher der Split.
+        classification = reason.split(":", 1)[1] if ":" in reason else None
+        print(json.dumps({"classification": classification, "checks": checks}, indent=2))
         if args.policy:
             with open(args.policy, encoding="utf-8") as handle:
                 policy = json.load(handle)
@@ -1793,7 +2005,7 @@ def main() -> int:
                 print(f"PROOF POLICY '{evaluation['policy_id']}' BLOCKED -- gated action '{evaluation['gates_action']}' denied. "
                       f"Missing: {', '.join(evaluation['blocked_by'])}")
                 return 6
-        return 0
+        return exit_code
     except (OSError, json.JSONDecodeError) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1
