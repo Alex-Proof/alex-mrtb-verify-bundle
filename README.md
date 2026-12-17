@@ -1,5 +1,7 @@
 # Independent Evidence Bundle Verifier
 
+[![test](https://github.com/Alex-Proof/alex-mrtb-verify-bundle/actions/workflows/test.yml/badge.svg)](https://github.com/Alex-Proof/alex-mrtb-verify-bundle/actions/workflows/test.yml)
+
 Der wichtigste Unabhaengigkeitstest ist als reproduzierbares Paket unter `independence/`
 dokumentiert: offline, auf einem fremden Linux-System und bei vollstaendig gestoppter
 ALEX-Runtime.
@@ -58,8 +60,29 @@ npm test
 
 Mehr Hintergrund und die drei reproduzierbaren Unabhaengigkeitstests (offline, auf einem fremden
 Linux-System, bei vollstaendig gestoppter ALEX-Runtime): Ordner [`independence/`](independence/).
+**Achtung:** `independence/verify.py` ist auf Quellstand `b3d1148` eingefroren und prueft NUR
+`independence/demo-pr-38.json` -- fuer jedes andere Bundle immer `verify.py`/`dist/verify.js` aus
+diesem Wurzelverzeichnis verwenden (siehe Warnung in [`independence/README.md`](independence/README.md)).
 
 ## Änderungsverlauf
+
+**Zuletzt bearbeitet:** 2026-11-17 (Action-SHA-Pins + Dependabot)
+**Von:** Alex-Proof
+
+`test.yml` nutzte als einziger Workflow noch Tag-Referenzen (`actions/checkout@v4`,
+`actions/setup-node@v4`, `actions/setup-python@v5`) statt der vollen Commit-SHA, die
+`release.yml`/`critical-file-cooldown.yml` bereits verwenden -- jetzt auf dieselben SHAs
+umgestellt. Zusaetzlich `.github/dependabot.yml` neu angelegt: woechentliches npm-Update
+gezielt fuer die vier `@peculiar/asn1-*`-Pakete (`asn1-cms`, `asn1-schema`, `asn1-tsp`,
+`asn1-x509`) sowie ein `github-actions`-Eintrag, damit zukuenftige SHA-Pins nicht unbemerkt
+veralten.
+
+**Zuletzt bearbeitet:** 2026-11-17 (CI-Badge)
+**Von:** Alex-Proof
+
+CI-Status-Badge oben ergaenzt (verlinkt auf `test.yml`-Workflow-Laeufe) -- Branch Protection auf
+`main` existiert bereits seit 13.11. (siehe Eintrag unten), nur die sichtbare Verknuepfung im
+README fehlte noch.
 
 **Zuletzt bearbeitet:** 2026-11-13 (signierter Branch-Protection-Snapshot pro Release)
 **Von:** Alex-Proof
@@ -668,6 +691,31 @@ Supported capability traces:
   with which final outcome). V2 verlangt zusätzlich Controller-Evidenz, vollständigen Diff-Hash,
   einen extern gelieferten Trust-Anchor und — bei R3/R4 — eine Sandbox-Attestierung. Fehlende
   Pflichtbelege ergeben `INCONCLUSIVE`; ältere V1-Bundles bleiben unverändert prüfbar.
+
+## Running in a sandbox without git/network access
+
+The TypeScript verifier's default path for `devtask.execution@1.0` V2 bundles with a
+`github_pr`-shaped `result_reference` spawns `git` to independently fetch both commits from
+github.com and re-derive the diff hash -- a real, unabstracted cross-check against the signed
+`diff_full_sha256`, not just a self-consistency check. In an environment that denies process
+spawn or network egress (a read-only/no-network sandbox, exactly the kind used to audit this
+verifier itself in isolation), that check fails with `git_operation_failed:...` and exit code 5.
+
+`ALEX_VERIFY_SKIP_GITHUB_DIFF=1` skips it deliberately, printing an unmissable warning instead of
+silently passing:
+
+```bash
+ALEX_VERIFY_SKIP_GITHUB_DIFF=1 node dist/verify.js bundle.json trusted-evidence.pem
+```
+
+This does not weaken what the verifier otherwise checks -- it only drops the one check that
+needs outbound network access. The diff is still bound cryptographically inside the bundle via
+`diff_full_sha256`; an independent reviewer can always re-derive and compare that hash from their
+own, separately fetched copy of the two commits, exactly as the `independence/` kit's own test
+protocols do.
+
+The Python verifier (`verify.py`) never performs this cross-check at all and needs no equivalent
+flag -- a pre-existing, documented TS-only capability, not a parity gap introduced here.
 
 ## Exact computation rule (hash chain + signature payload)
 
