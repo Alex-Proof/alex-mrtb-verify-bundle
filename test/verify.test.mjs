@@ -451,3 +451,47 @@ test("evaluateProofPolicy: independent_witness ist nur erfuellt, wenn der Verifi
     server.close();
   }
 });
+
+// 18.12.2026: evidence_proof_levels (core/mrtb/evidenceBundle.server.ts, additive three-tier proof
+// schema) attaches even later than receipt_chain_entry/independent_verifier_attestation in the real
+// production pipeline -- same bug class as the receipt_chain_entry fix referenced in
+// withoutReceiptChainEntry() above. Found during a deliberate repo-wide sweep for this exact pattern,
+// not reported upstream as a separate issue.
+test("accepts a correctly signed bundle with evidence_proof_levels attached afterwards", () => {
+  const bundle = signedBundle({ events: [verifiedEvent] });
+  const withLevels = { ...bundle, evidence_proof_levels: { schema_version: "evidence-proof-levels@1.0" } };
+  assert.deepEqual(verifyBundleObject(withLevels), { ok: true });
+});
+
+test("crossCheckObserverReceipt ignores evidence_proof_levels attached after the observer receipt", async () => {
+  const baseBundle = proofPolicyBundle();
+  const receivedAt = "2026-09-06T00:00:05.000Z";
+  const expectedBundleSha256 = sha256(JSON.stringify(baseBundle));
+  const leafHash = createHash("sha256").update(Buffer.concat([Buffer.from([0x00]), Buffer.from(JSON.stringify({
+    bundle_id: baseBundle.bundle_id, bundle_sha256: expectedBundleSha256, run_id: baseBundle.run_id,
+    executed_at: baseBundle.executed_at, received_at: receivedAt,
+  }))])).digest("hex");
+
+  const server = createServer((req, res) => {
+    if (req.url === `/observer/receipt/${baseBundle.bundle_id}`) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ found: true, bundle_sha256: expectedBundleSha256, received_at: receivedAt, inclusion: { audit_path: [], root_hash: leafHash }, anchor: { status: "pending" } }));
+      return;
+    }
+    res.writeHead(404); res.end();
+  });
+  await new Promise((resolve) => server.listen(0, resolve));
+  try {
+    const address = server.address();
+    const observerUrl = `http://127.0.0.1:${address.port}`;
+    const bundleWithReceipt = {
+      ...baseBundle,
+      observer_receipt: { schema_version: "observer-receipt@1.0", observer_url: observerUrl, leaf_index: 0, received_at: receivedAt },
+      evidence_proof_levels: { schema_version: "evidence-proof-levels@1.0" },
+    };
+    const result = await crossCheckObserverReceipt(bundleWithReceipt);
+    assert.deepEqual(result, { ok: true, anchor_status: "pending" });
+  } finally {
+    server.close();
+  }
+});
