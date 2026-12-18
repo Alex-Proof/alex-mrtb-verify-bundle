@@ -691,6 +691,11 @@ Supported capability traces:
   with which final outcome). V2 verlangt zusätzlich Controller-Evidenz, vollständigen Diff-Hash,
   einen extern gelieferten Trust-Anchor und — bei R3/R4 — eine Sandbox-Attestierung. Fehlende
   Pflichtbelege ergeben `INCONCLUSIVE`; ältere V1-Bundles bleiben unverändert prüfbar.
+- `assistant.action.request@1.0` -> `assistant_action_requested:` (an external, non-coding
+  assistant requests an action, gets a human approval, and a signed evidence package — structurally
+  separate from `devtask.execution@1.0` because no git diff/PR/repo context ever exists here).
+  `approval_attestation_required` must be `true`; the embedded `assistant_action_evidence` is
+  independently re-hashed against `action_payload`, never trusted as given.
 
 ## Running in a sandbox without git/network access
 
