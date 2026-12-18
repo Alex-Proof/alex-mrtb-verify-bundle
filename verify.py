@@ -1448,12 +1448,23 @@ def verify_validation_attestation(attestation: dict[str, Any], trusted_key: str,
 # serialisiert), sonst matcht bundle_sha256/validation_attestation_sha256 nie.
 #
 # 17.12.2026: gleicher same_key_material()-Nachtrag wie bei verify_validation_attestation() oben.
-def verify_reviewer_attestation(attestation: dict[str, Any], trusted_key: str, bundle_bytes: bytes, validation_bytes: bytes) -> tuple[bool, str | None]:
+#
+# 17.12.2026 (externer Kritiker, dritter Nachtrag -- echter Fund): schema_version war hier bisher
+# ungeprueft (anders als in verify_validation_attestation() direkt darueber), und nichts verglich
+# den Reviewer-Key gegen den Validation-Signer-Key -- derselbe Schluessel konnte Lauf UND Review
+# signieren, Claim-Ladder=L3 wurde trotzdem gedruckt. validation_public_key ist der bereits gegen
+# seinen eigenen Trust-Anchor verifizierte public_key aus verify_validation_attestation() (vom
+# Caller durchgereicht, s. main() unten) -- Vergleich auf das tatsaechlich signierte Material, nicht
+# auf die CLI-Argumentpfade, sonst waere die Pruefung durch zwei identische Key-Dateien mit
+# unterschiedlichem Pfadnamen umgehbar.
+def verify_reviewer_attestation(attestation: dict[str, Any], trusted_key: str, bundle_bytes: bytes, validation_bytes: bytes, validation_public_key: str) -> tuple[bool, str | None]:
     public_key = attestation.get("public_key")
     if not isinstance(public_key, str) or not same_key_material(public_key, trusted_key) or attestation.get("reviewer_key_id") != key_id(trusted_key):
         return False, "untrusted_reviewer"
-    if attestation.get("bundle_sha256") != sha256_bytes(bundle_bytes) or attestation.get("validation_attestation_sha256") != sha256_bytes(validation_bytes):
+    if attestation.get("schema_version") != "reviewer-attestation@1.0" or attestation.get("bundle_sha256") != sha256_bytes(bundle_bytes) or attestation.get("validation_attestation_sha256") != sha256_bytes(validation_bytes):
         return False, "review_scope_mismatch"
+    if same_key_material(public_key, validation_public_key):
+        return False, "reviewer_not_independent"
     payload = {key: value for key, value in attestation.items() if key not in ("signature", "public_key", "reviewer_key_id")}
     if not openssl_verify(public_key, canonical_evidence_bytes(payload), str(attestation.get("signature", ""))):
         return False, "invalid_reviewer_signature"
@@ -2091,7 +2102,7 @@ def main() -> int:
                 if args.reviewer_key:
                     with open(args.reviewer_key, encoding="utf-8") as handle:
                         reviewer_key = handle.read()
-                review_ok, review_reason = verify_reviewer_attestation(review, reviewer_key, bundle_file_bytes, validation_bytes)
+                review_ok, review_reason = verify_reviewer_attestation(review, reviewer_key, bundle_file_bytes, validation_bytes, validation.get("public_key", ""))
                 if not review_ok:
                     print(f"Reviewer verification failed: {review_reason}", file=sys.stderr)
                     return 4

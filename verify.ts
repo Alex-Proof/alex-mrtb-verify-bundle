@@ -73,12 +73,21 @@ export function verifyValidationAttestation(attestation: ValidationAttestationV1
   return { ok: true };
 }
 
-export function verifyReviewerAttestation(attestation: ReviewerAttestationV1, trustedPublicKey: string, bundleBytes: Buffer, validationBytes: Buffer): { ok: boolean; reason?: string } {
+// 17.12.2026 (externer Kritiker, dritter Nachtrag -- echter Fund): schema_version war hier bisher
+// ungeprueft (anders als in verifyValidationAttestation() direkt darueber), und nichts verglich den
+// Reviewer-Key gegen den Validation-Signer-Key -- derselbe Schluessel konnte Lauf UND Review
+// signieren, Claim-Ladder=L3 wurde trotzdem gedruckt. validationPublicKey ist der bereits gegen
+// seinen eigenen Trust-Anchor verifizierte public_key aus verifyValidationAttestation() (vom Caller
+// durchgereicht, s. main() unten) -- Vergleich auf das tatsaechlich signierte Material, nicht auf die
+// CLI-Argumentpfade, sonst waere die Pruefung durch zwei identische Key-Dateien mit unterschiedlichem
+// Pfadnamen umgehbar.
+export function verifyReviewerAttestation(attestation: ReviewerAttestationV1, trustedPublicKey: string, bundleBytes: Buffer, validationBytes: Buffer, validationPublicKey: string): { ok: boolean; reason?: string } {
   const { signature, public_key, reviewer_key_id, ...payload } = attestation;
   // 09.12.2026 (A-075/A-078-Nachtrag, externer Kritiker): DER-Byte-Vergleich statt PEM-Text/Hash-
   // Text-Vergleich, s. Kommentar bei sameKeyMaterial()/canonicalKeyBodyForHash() unten.
   if (!sameKeyMaterial(public_key, trustedPublicKey) || reviewer_key_id !== evidenceSignerKeyId(trustedPublicKey)) return { ok: false, reason: "untrusted_reviewer" };
-  if (attestation.bundle_sha256 !== sha256(bundleBytes) || attestation.validation_attestation_sha256 !== sha256(validationBytes)) return { ok: false, reason: "review_scope_mismatch" };
+  if (attestation.schema_version !== "reviewer-attestation@1.0" || attestation.bundle_sha256 !== sha256(bundleBytes) || attestation.validation_attestation_sha256 !== sha256(validationBytes)) return { ok: false, reason: "review_scope_mismatch" };
+  if (sameKeyMaterial(public_key, validationPublicKey)) return { ok: false, reason: "reviewer_not_independent" };
   if (!verify(null, Buffer.from(canonical(payload)), public_key, Buffer.from(signature, "base64"))) return { ok: false, reason: "invalid_reviewer_signature" };
   if (attestation.decision !== "approved") return { ok: false, reason: "review_rejected" };
   return { ok: true };
@@ -4042,7 +4051,7 @@ async function main() {
     if (argv[7]) {
       const bundleBytes = readFileSync(bundlePath); const review = JSON.parse(readFileSync(argv[7], "utf8")) as ReviewerAttestationV1;
       const reviewerKey = argv[8] ? readFileSync(argv[8], "utf8") : "";
-      const reviewResult = verifyReviewerAttestation(review, reviewerKey, bundleBytes, validationBytes);
+      const reviewResult = verifyReviewerAttestation(review, reviewerKey, bundleBytes, validationBytes, validation.public_key);
       if (!reviewResult.ok) { console.error(`Reviewer verification failed: ${reviewResult.reason}`); process.exitCode = 4; return; }
       console.log("   independent validation + reviewer signature verified (Claim-Ladder=L3)");
       checks.independent_reviewer = "ok";

@@ -86,13 +86,17 @@ function pythonValidation(attestation, trustedKey, expectedCommit) {
   return JSON.parse(result.stdout.trim());
 }
 
-function pythonReviewer(attestation, trustedKey, bundleText, validationText) {
+// 17.12.2026 (externer Kritiker, dritter Nachtrag): validationPublicKey ist der bereits gegen seinen
+// eigenen Trust-Anchor verifizierte public_key der Validation-Attestation -- Default "" (kein
+// Validation-Signer bekannt) darf NIE zufaellig mit einem echten Reviewer-Key matchen.
+function pythonReviewer(attestation, trustedKey, bundleText, validationText, validationPublicKey = "") {
   const dir = mkdtempSync(join(tmpdir(), "rev-attestation-"));
   const inputPath = join(dir, "input.json");
   writeFileSync(inputPath, JSON.stringify({
     attestation, trusted_key: trustedKey,
     bundle_b64: Buffer.from(bundleText).toString("base64"),
     validation_b64: Buffer.from(validationText).toString("base64"),
+    validation_public_key: validationPublicKey,
   }), "utf8");
   const script = [
     "import importlib.util,json,sys,base64",
@@ -101,7 +105,7 @@ function pythonReviewer(attestation, trustedKey, bundleText, validationText) {
     "d=json.load(open(sys.argv[2],encoding='utf-8'))",
     "bundle_bytes=base64.b64decode(d['bundle_b64'])",
     "validation_bytes=base64.b64decode(d['validation_b64'])",
-    "ok,reason=m.verify_reviewer_attestation(d['attestation'],d['trusted_key'],bundle_bytes,validation_bytes)",
+    "ok,reason=m.verify_reviewer_attestation(d['attestation'],d['trusted_key'],bundle_bytes,validation_bytes,d['validation_public_key'])",
     "print(json.dumps({'ok':ok,'reason':reason}))",
   ].join(";");
   const result = spawnSync(process.env.PYTHON ?? "python", ["-c", script, `${verifierDir}/verify.py`, inputPath], { encoding: "utf8" });
@@ -150,7 +154,37 @@ test("validation attestation: ein nicht gepinnter Schluessel wird in TS UND Pyth
   assert.equal(pythonValidation(attestation, otherPem, "commit-a").reason, "untrusted_evidence_runner");
 });
 
-test("reviewer attestation: TS und Python akzeptieren denselben echten Nachweis und lehnen denselben Scope-Mismatch ab", () => {
+test("reviewer attestation: TS und Python akzeptieren denselben echten Nachweis (ANDERER Validation-Key) und lehnen denselben Scope-Mismatch ab", () => {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const pem = publicKey.export({ type: "spki", format: "pem" }).toString();
+  // 17.12.2026 (externer Kritiker, dritter Nachtrag, c1): eigener Validation-Signer-Key, DISTINKT
+  // vom Reviewer-Key -- reproduziert den echten Zwei-Personen-Fall, nicht nur denselben Schluessel
+  // fuer beide Rollen.
+  const { publicKey: validationPublicKeyObj } = generateKeyPairSync("ed25519");
+  const validationPem = validationPublicKeyObj.export({ type: "spki", format: "pem" }).toString();
+  const bundle = Buffer.from("bundle"); const validation = Buffer.from("validation");
+  const payload = {
+    schema_version: "reviewer-attestation@1.0", reviewer_id: "reviewer-server-1", decision: "approved",
+    reviewed_at: "2026-08-27T00:02:00Z", bundle_sha256: sha256(bundle), validation_attestation_sha256: sha256(validation),
+  };
+  const attestation = {
+    ...payload, reviewer_key_id: `ed25519:${sha256(pem)}`, public_key: pem,
+    signature: sign(null, Buffer.from(canonical(payload)), privateKey).toString("base64"),
+  };
+
+  assert.deepEqual(verifyReviewerAttestation(attestation, pem, bundle, validation, validationPem), { ok: true });
+  assert.deepEqual(pythonReviewer(attestation, pem, "bundle", "validation", validationPem), { ok: true, reason: null });
+
+  assert.equal(verifyReviewerAttestation(attestation, pem, Buffer.from("changed"), validation, validationPem).reason, "review_scope_mismatch");
+  assert.equal(pythonReviewer(attestation, pem, "changed", "validation", validationPem).reason, "review_scope_mismatch");
+});
+
+// 17.12.2026 (externer Kritiker, dritter Nachtrag -- echter Fund, c2): verifyReviewerAttestation()
+// hatte bisher keinen Vergleich gegen den Validation-Signer-Key -- derselbe Schluessel konnte Lauf
+// UND Review signieren, Claim-Ladder=L3 wurde trotzdem gedruckt (main() in verify.ts/verify.py).
+// Mutationscheck s. ACCEPTANCE-reviewer-independence.json c5 -- Check vorrueubergehend entfernt,
+// dieser Test rot, zurueckgesetzt, wieder gruen.
+test("reviewer attestation: Selbst-Review (gleicher Schluessel wie Validation) wird in TS UND Python abgelehnt (reviewer_not_independent)", () => {
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   const pem = publicKey.export({ type: "spki", format: "pem" }).toString();
   const bundle = Buffer.from("bundle"); const validation = Buffer.from("validation");
@@ -163,11 +197,30 @@ test("reviewer attestation: TS und Python akzeptieren denselben echten Nachweis 
     signature: sign(null, Buffer.from(canonical(payload)), privateKey).toString("base64"),
   };
 
-  assert.deepEqual(verifyReviewerAttestation(attestation, pem, bundle, validation), { ok: true });
-  assert.deepEqual(pythonReviewer(attestation, pem, "bundle", "validation"), { ok: true, reason: null });
+  // validationPublicKey === pem: derselbe Schluessel hat (fiktiv) Lauf UND Review signiert.
+  assert.equal(verifyReviewerAttestation(attestation, pem, bundle, validation, pem).reason, "reviewer_not_independent");
+  assert.equal(pythonReviewer(attestation, pem, "bundle", "validation", pem).reason, "reviewer_not_independent");
+});
 
-  assert.equal(verifyReviewerAttestation(attestation, pem, Buffer.from("changed"), validation).reason, "review_scope_mismatch");
-  assert.equal(pythonReviewer(attestation, pem, "changed", "validation").reason, "review_scope_mismatch");
+// 17.12.2026 (externer Kritiker, dritter Nachtrag -- echter Fund, c3): schema_version war bisher
+// ungeprueft, anders als in verify_validation_attestation(). Parity-Fix: dieselbe Pruefung wie dort.
+test("reviewer attestation: falsche/fehlende schema_version wird in TS UND Python abgelehnt (review_scope_mismatch)", () => {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const pem = publicKey.export({ type: "spki", format: "pem" }).toString();
+  const { publicKey: validationPublicKeyObj } = generateKeyPairSync("ed25519");
+  const validationPem = validationPublicKeyObj.export({ type: "spki", format: "pem" }).toString();
+  const bundle = Buffer.from("bundle"); const validation = Buffer.from("validation");
+  const payload = {
+    schema_version: "reviewer-attestation@2.0", reviewer_id: "reviewer-server-1", decision: "approved",
+    reviewed_at: "2026-08-27T00:02:00Z", bundle_sha256: sha256(bundle), validation_attestation_sha256: sha256(validation),
+  };
+  const attestation = {
+    ...payload, reviewer_key_id: `ed25519:${sha256(pem)}`, public_key: pem,
+    signature: sign(null, Buffer.from(canonical(payload)), privateKey).toString("base64"),
+  };
+
+  assert.equal(verifyReviewerAttestation(attestation, pem, bundle, validation, validationPem).reason, "review_scope_mismatch");
+  assert.equal(pythonReviewer(attestation, pem, "bundle", "validation", validationPem).reason, "review_scope_mismatch");
 });
 
 test("reviewer attestation: ein nicht gepinnter Schluessel wird in TS UND Python abgelehnt (untrusted_reviewer)", () => {
