@@ -368,3 +368,152 @@ test("reviewer attestation: TS und Python akzeptieren einen Anchor-Schluessel mi
   assert.deepEqual(verifyReviewerAttestation(attestation, paddingVariantTrustedKey, bundle, validation), { ok: true });
   assert.deepEqual(pythonReviewer(attestation, paddingVariantTrustedKey, "bundle", "validation"), { ok: true, reason: null });
 });
+
+// 17.12.2026 (externer Kritiker, dritter Nachtrag, c4 -- echte End-to-End-Lücke geschlossen):
+// alle Tests oben rufen verifyReviewerAttestation()/verify_reviewer_attestation() DIREKT auf --
+// main() selbst (die Verdrahtung in verify.ts argv[5..8] bzw. verify.py --validation-attestation/
+// --reviewer-attestation) war bisher in KEINEM Test im gesamten Repo ueber einen echten
+// gespawnten Prozess erreicht worden (per grep bestaetigt: kein Test spawnt dist/verify.js oder
+// verify.py mit einem Trust-Anchor UND Validation-/Reviewer-Flags zusammen). Dieser Test schliesst
+// genau diese Luecke: echter Bundle-Datei, echter Trust-Anchor-Key, echte Validation-/
+// Reviewer-Attestation-Dateien, ECHTER Kindprozess (node dist/verify.js bzw. python verify.py),
+// kein direkter Funktionsaufruf.
+function ev(prefix, obj) { return prefix + JSON.stringify(obj); }
+function buildHashChain(events) {
+  const chain = [];
+  let prev = "genesis";
+  for (const e of events) {
+    const hash = sha256(prev + e);
+    chain.push(hash);
+    prev = hash;
+  }
+  return chain;
+}
+
+test("E2E (echter Kindprozess, TS UND Python): main() lehnt Selbst-Review ueber die echten CLI-Argumente ab (exit 4, reviewer_not_independent), kein 'Claim-Ladder=L3'", () => {
+  const dir = mkdtempSync(join(tmpdir(), "e2e-reviewer-independence-"));
+  const bundleSigner = generateKeyPairSync("ed25519", { privateKeyEncoding: { format: "pem", type: "pkcs8" }, publicKeyEncoding: { format: "pem", type: "spki" } });
+  const sameKey = generateKeyPairSync("ed25519", { privateKeyEncoding: { format: "pem", type: "pkcs8" }, publicKeyEncoding: { format: "pem", type: "spki" } });
+
+  // Minimaler, echter, legacy-signierter Bundle (kein controller_evidence -> GitHub-Diff-
+  // Gegenpruefung ist "not_applicable", kein Netzwerkaufruf noetig; kein approval_attestation ->
+  // Approval-Pruefung entfaellt). Trust-Anchor MUSS dem eingebetteten Key entsprechen (Legacy-Pfad
+  // pinnt, sobald ein trustedPublicKey uebergeben wird, s. verifyBundleObject()).
+  const events = [ev("memory_write:", { entry_id: "e1", actual_agent_id: "a1", provenance_agent_id: "a1", actual_source_hash: "h1", provenance_source_hash: "h1" })];
+  const bundlePayload = {
+    bundle_id: "e2e-reviewer-independence-bundle", capability: "memory.provenance.attached@1.0", run_id: "run-1",
+    claim_ladder: "L0", executed_at: "2026-08-27T00:00:00Z", trace_events: events, trace_hash_chain: buildHashChain(events),
+    outcome: "verified",
+  };
+  const bundleSignature = sign(null, Buffer.from(JSON.stringify(bundlePayload)), bundleSigner.privateKey).toString("base64");
+  const bundle = { ...bundlePayload, public_key: bundleSigner.publicKey, signature: bundleSignature };
+
+  // expected_commit in verify_validation_attestation()/verifyValidationAttestation() kommt aus
+  // bundle.controller_evidence?.repository_state?.result_commit -- hier nicht vorhanden, also "".
+  const environment = { image_digest: `node@sha256:${"a".repeat(64)}`, network: "none" };
+  const validationPayload = {
+    schema_version: "validation-attestation@1.0", producer: "independent_evidence_runner", repository_commit: "",
+    environment, environment_sha256: sha256(canonical(environment)), started_at: "2026-08-27T00:00:00Z", completed_at: "2026-08-27T00:01:00Z",
+    duration_ms: 60000, exit_code: 0, passed: true, stdout_sha256: "b".repeat(64), stderr_sha256: "c".repeat(64), report_sha256: "d".repeat(64),
+  };
+  const validation = {
+    ...validationPayload, signer_key_id: `ed25519:${sha256(sameKey.publicKey)}`, public_key: sameKey.publicKey,
+    signature: sign(null, Buffer.from(canonical(validationPayload)), sameKey.privateKey).toString("base64"),
+  };
+
+  const bundlePath = join(dir, "bundle.json"); writeFileSync(bundlePath, JSON.stringify(bundle), "utf8");
+  const trustedKeyPath = join(dir, "trusted-key.pem"); writeFileSync(trustedKeyPath, bundleSigner.publicKey, "utf8");
+  const validationPath = join(dir, "validation.json"); writeFileSync(validationPath, JSON.stringify(validation), "utf8");
+  const sameKeyPath = join(dir, "same-key.pem"); writeFileSync(sameKeyPath, sameKey.publicKey, "utf8");
+
+  // Reviewer-Attestation: bundle_sha256/validation_attestation_sha256 muessen gegen die ROHEN,
+  // tatsaechlich auf Platte stehenden Bytes gebildet werden (main() liest bundlePath/validationPath
+  // per readFileSync, nicht per Neu-Serialisierung).
+  const bundleBytesOnDisk = Buffer.from(JSON.stringify(bundle), "utf8");
+  const validationBytesOnDisk = Buffer.from(JSON.stringify(validation), "utf8");
+  const reviewPayload = {
+    schema_version: "reviewer-attestation@1.0", reviewer_id: "reviewer-server-1", decision: "approved",
+    reviewed_at: "2026-08-27T00:02:00Z", bundle_sha256: sha256(bundleBytesOnDisk), validation_attestation_sha256: sha256(validationBytesOnDisk),
+  };
+  // SELBE sameKey signiert auch die Review -- fiktiver Selbst-Review-Fall.
+  const review = {
+    ...reviewPayload, reviewer_key_id: `ed25519:${sha256(sameKey.publicKey)}`, public_key: sameKey.publicKey,
+    signature: sign(null, Buffer.from(canonical(reviewPayload)), sameKey.privateKey).toString("base64"),
+  };
+  const reviewPath = join(dir, "review.json"); writeFileSync(reviewPath, JSON.stringify(review), "utf8");
+
+  const node = spawnSync("node", [
+    "dist/verify.js", bundlePath, trustedKeyPath, trustedKeyPath, validationPath, sameKeyPath, reviewPath, sameKeyPath,
+  ], { cwd: verifierDir, encoding: "utf8" });
+  assert.equal(node.status, 4, `TS exit code, stderr=${node.stderr}`);
+  assert.match(node.stderr, /Reviewer verification failed: reviewer_not_independent/);
+  assert.doesNotMatch(node.stdout, /Claim-Ladder=L3/);
+
+  const python = spawnSync(process.env.PYTHON ?? "python", [
+    "verify.py", bundlePath, trustedKeyPath, trustedKeyPath,
+    "--validation-attestation", validationPath, "--validation-evidence-key", sameKeyPath,
+    "--reviewer-attestation", reviewPath, "--reviewer-key", sameKeyPath,
+  ], { cwd: verifierDir, encoding: "utf8" });
+  assert.equal(python.status, 4, `Python exit code, stderr=${python.stderr}`);
+  assert.match(python.stderr, /Reviewer verification failed: reviewer_not_independent/);
+  assert.doesNotMatch(python.stdout, /Claim-Ladder=L3/);
+});
+
+test("E2E (echter Kindprozess, TS UND Python): main() akzeptiert ZWEI Personen (verschiedene Keys) ueber die echten CLI-Argumente und druckt Claim-Ladder=L3", () => {
+  const dir = mkdtempSync(join(tmpdir(), "e2e-reviewer-independent-ok-"));
+  const bundleSigner = generateKeyPairSync("ed25519", { privateKeyEncoding: { format: "pem", type: "pkcs8" }, publicKeyEncoding: { format: "pem", type: "spki" } });
+  const validationSigner = generateKeyPairSync("ed25519", { privateKeyEncoding: { format: "pem", type: "pkcs8" }, publicKeyEncoding: { format: "pem", type: "spki" } });
+  const reviewerSigner = generateKeyPairSync("ed25519", { privateKeyEncoding: { format: "pem", type: "pkcs8" }, publicKeyEncoding: { format: "pem", type: "spki" } });
+
+  const events = [ev("memory_write:", { entry_id: "e1", actual_agent_id: "a1", provenance_agent_id: "a1", actual_source_hash: "h1", provenance_source_hash: "h1" })];
+  const bundlePayload = {
+    bundle_id: "e2e-reviewer-independent-ok-bundle", capability: "memory.provenance.attached@1.0", run_id: "run-1",
+    claim_ladder: "L0", executed_at: "2026-08-27T00:00:00Z", trace_events: events, trace_hash_chain: buildHashChain(events),
+    outcome: "verified",
+  };
+  const bundleSignature = sign(null, Buffer.from(JSON.stringify(bundlePayload)), bundleSigner.privateKey).toString("base64");
+  const bundle = { ...bundlePayload, public_key: bundleSigner.publicKey, signature: bundleSignature };
+
+  const environment = { image_digest: `node@sha256:${"a".repeat(64)}`, network: "none" };
+  const validationPayload = {
+    schema_version: "validation-attestation@1.0", producer: "independent_evidence_runner", repository_commit: "",
+    environment, environment_sha256: sha256(canonical(environment)), started_at: "2026-08-27T00:00:00Z", completed_at: "2026-08-27T00:01:00Z",
+    duration_ms: 60000, exit_code: 0, passed: true, stdout_sha256: "b".repeat(64), stderr_sha256: "c".repeat(64), report_sha256: "d".repeat(64),
+  };
+  const validation = {
+    ...validationPayload, signer_key_id: `ed25519:${sha256(validationSigner.publicKey)}`, public_key: validationSigner.publicKey,
+    signature: sign(null, Buffer.from(canonical(validationPayload)), validationSigner.privateKey).toString("base64"),
+  };
+
+  const bundlePath = join(dir, "bundle.json"); writeFileSync(bundlePath, JSON.stringify(bundle), "utf8");
+  const trustedKeyPath = join(dir, "trusted-key.pem"); writeFileSync(trustedKeyPath, bundleSigner.publicKey, "utf8");
+  const validationPath = join(dir, "validation.json"); writeFileSync(validationPath, JSON.stringify(validation), "utf8");
+  const validationKeyPath = join(dir, "validation-key.pem"); writeFileSync(validationKeyPath, validationSigner.publicKey, "utf8");
+  const reviewerKeyPath = join(dir, "reviewer-key.pem"); writeFileSync(reviewerKeyPath, reviewerSigner.publicKey, "utf8");
+
+  const bundleBytesOnDisk = Buffer.from(JSON.stringify(bundle), "utf8");
+  const validationBytesOnDisk = Buffer.from(JSON.stringify(validation), "utf8");
+  const reviewPayload = {
+    schema_version: "reviewer-attestation@1.0", reviewer_id: "reviewer-server-1", decision: "approved",
+    reviewed_at: "2026-08-27T00:02:00Z", bundle_sha256: sha256(bundleBytesOnDisk), validation_attestation_sha256: sha256(validationBytesOnDisk),
+  };
+  const review = {
+    ...reviewPayload, reviewer_key_id: `ed25519:${sha256(reviewerSigner.publicKey)}`, public_key: reviewerSigner.publicKey,
+    signature: sign(null, Buffer.from(canonical(reviewPayload)), reviewerSigner.privateKey).toString("base64"),
+  };
+  const reviewPath = join(dir, "review.json"); writeFileSync(reviewPath, JSON.stringify(review), "utf8");
+
+  const node = spawnSync("node", [
+    "dist/verify.js", bundlePath, trustedKeyPath, trustedKeyPath, validationPath, validationKeyPath, reviewPath, reviewerKeyPath,
+  ], { cwd: verifierDir, encoding: "utf8" });
+  assert.equal(node.status, 0, `TS exit code, stderr=${node.stderr}`);
+  assert.match(node.stdout, /Claim-Ladder=L3/);
+
+  const python = spawnSync(process.env.PYTHON ?? "python", [
+    "verify.py", bundlePath, trustedKeyPath, trustedKeyPath,
+    "--validation-attestation", validationPath, "--validation-evidence-key", validationKeyPath,
+    "--reviewer-attestation", reviewPath, "--reviewer-key", reviewerKeyPath,
+  ], { cwd: verifierDir, encoding: "utf8" });
+  assert.equal(python.status, 0, `Python exit code, stderr=${python.stderr}`);
+  assert.match(python.stdout, /Claim-Ladder=L3/);
+});
