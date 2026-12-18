@@ -73,12 +73,21 @@ export function verifyValidationAttestation(attestation: ValidationAttestationV1
   return { ok: true };
 }
 
-export function verifyReviewerAttestation(attestation: ReviewerAttestationV1, trustedPublicKey: string, bundleBytes: Buffer, validationBytes: Buffer): { ok: boolean; reason?: string } {
+// 17.12.2026 (externer Kritiker, dritter Nachtrag -- echter Fund): schema_version war hier bisher
+// ungeprueft (anders als in verifyValidationAttestation() direkt darueber), und nichts verglich den
+// Reviewer-Key gegen den Validation-Signer-Key -- derselbe Schluessel konnte Lauf UND Review
+// signieren, Claim-Ladder=L3 wurde trotzdem gedruckt. validationPublicKey ist der bereits gegen
+// seinen eigenen Trust-Anchor verifizierte public_key aus verifyValidationAttestation() (vom Caller
+// durchgereicht, s. main() unten) -- Vergleich auf das tatsaechlich signierte Material, nicht auf die
+// CLI-Argumentpfade, sonst waere die Pruefung durch zwei identische Key-Dateien mit unterschiedlichem
+// Pfadnamen umgehbar.
+export function verifyReviewerAttestation(attestation: ReviewerAttestationV1, trustedPublicKey: string, bundleBytes: Buffer, validationBytes: Buffer, validationPublicKey: string): { ok: boolean; reason?: string } {
   const { signature, public_key, reviewer_key_id, ...payload } = attestation;
   // 09.12.2026 (A-075/A-078-Nachtrag, externer Kritiker): DER-Byte-Vergleich statt PEM-Text/Hash-
   // Text-Vergleich, s. Kommentar bei sameKeyMaterial()/canonicalKeyBodyForHash() unten.
   if (!sameKeyMaterial(public_key, trustedPublicKey) || reviewer_key_id !== evidenceSignerKeyId(trustedPublicKey)) return { ok: false, reason: "untrusted_reviewer" };
-  if (attestation.bundle_sha256 !== sha256(bundleBytes) || attestation.validation_attestation_sha256 !== sha256(validationBytes)) return { ok: false, reason: "review_scope_mismatch" };
+  if (attestation.schema_version !== "reviewer-attestation@1.0" || attestation.bundle_sha256 !== sha256(bundleBytes) || attestation.validation_attestation_sha256 !== sha256(validationBytes)) return { ok: false, reason: "review_scope_mismatch" };
+  if (sameKeyMaterial(public_key, validationPublicKey)) return { ok: false, reason: "reviewer_not_independent" };
   if (!verify(null, Buffer.from(canonical(payload)), public_key, Buffer.from(signature, "base64"))) return { ok: false, reason: "invalid_reviewer_signature" };
   if (attestation.decision !== "approved") return { ok: false, reason: "review_rejected" };
   return { ok: true };
@@ -2508,7 +2517,9 @@ function canonicalKeyBodyForHash(pem: string): string {
   return `-----BEGIN PUBLIC KEY-----\n${canonicalBody}\n-----END PUBLIC KEY-----\n`;
 }
 
-function evidenceSignerKeyId(publicKey: string): string {
+// export: Testbarkeit der Hash-Identitaet selbst, unabhaengig vom getrennten, bereits in PR #54
+// (fix/a043-refuse-gate-pem-normalize) behandelten sameKeyMaterial()-Vergleich im Trust-Gate.
+export function evidenceSignerKeyId(publicKey: string): string {
   return `ed25519:${createHash("sha256").update(canonicalKeyBodyForHash(publicKey)).digest("hex")}`;
 }
 
@@ -2540,13 +2551,30 @@ function normalizePem(pem: string): string {
 // denselben Schluessel dekodieren -- ein so umkodierter, aber DER-byte-identischer Trust-Anchor-Key
 // wurde von jedem reinen Textvergleich (public_key !== trustedPublicKey bzw.
 // normalizePem(a) !== normalizePem(b)) faelschlich als untrusted_* abgelehnt. pemKeyBody()/
-// sameKeyMaterial() dekodieren stattdessen zu Bytes und vergleichen DIE.
+// sameKeyMaterial() dekodieren stattdessen zu Bytes und vergleichen DIE (isStrictBase64() oben,
+// bereits definiert bei canonicalKeyBodyForHash()).
+
+// 05.12.2026 (A-052-Nachtrag, externer Kritiker -- echter Fund, Parity zu alex-core's verify.ts):
+// normalizePem() haelt das PEM-Label (BEGIN/END-Zeile) als Teil des Vergleichswerts. Derselbe
+// Base64-Koerper (identische DER-Bytes), nur unter einem anderen Label neu verpackt, matchte deshalb
+// NICHT. pemKeyBody() extrahiert deshalb nur noch den Base64-Koerper, unabhaengig vom Label.
 function pemKeyBody(pem: string): string {
   const match = /^-----BEGIN [A-Z0-9 ]+-----([\s\S]*?)-----END [A-Z0-9 ]+-----/.exec(pem.trim());
   const body = match ? match[1] : pem;
   return body.replace(/\s+/g, "");
 }
 
+// 06.12.2026 (A-052/A-043-Nachtrag, externer Kritiker -- echter Fund, Parity zu alex-core's
+// verify.ts): pemKeyBody() allein vergleicht noch den Base64-TEXT, nicht die dekodierten DER-Bytes.
+// Die letzten 1-2 Base64-Zeichen vor dem Padding tragen ungenutzte Bits, die laut Spec 0 sein
+// muessen, von Decodern aber ignoriert werden -- zwei Base64-Strings koennen sich allein in diesen
+// Bits unterscheiden und trotzdem denselben Schluessel dekodieren.
+//
+// Bewusst NICHT per crypto.createPublicKey(pem).export(...): OpenSSLs PEM-Dekodierung waehlt den
+// Parser nach dem Label, nicht nach dem tatsaechlichen DER-Inhalt -- ein Label-Bypass waere sonst
+// durch einen Parse-Fehler (sameKeyMaterial faellt in den catch-Zweig, false) UNENTDECKT
+// zurueckgekehrt, nur eine Ebene tiefer. Stattdessen wird der Base64-Koerper (label-unabhaengig, wie
+// pemKeyBody() ihn liefert) direkt zu Bytes dekodiert und byteweise verglichen.
 function sameKeyMaterial(pemA: string, pemB: string): boolean {
   try {
     const bodyA = pemKeyBody(pemA);
@@ -4065,7 +4093,7 @@ async function main() {
     if (argv[7]) {
       const bundleBytes = readFileSync(bundlePath); const review = JSON.parse(readFileSync(argv[7], "utf8")) as ReviewerAttestationV1;
       const reviewerKey = argv[8] ? readFileSync(argv[8], "utf8") : "";
-      const reviewResult = verifyReviewerAttestation(review, reviewerKey, bundleBytes, validationBytes);
+      const reviewResult = verifyReviewerAttestation(review, reviewerKey, bundleBytes, validationBytes, validation.public_key);
       if (!reviewResult.ok) { console.error(`Reviewer verification failed: ${reviewResult.reason}`); process.exitCode = 4; return; }
       console.log("   independent validation + reviewer signature verified (Claim-Ladder=L3)");
       checks.independent_reviewer = "ok";

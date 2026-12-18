@@ -96,7 +96,16 @@ def sha256_text(value: str) -> str:
 # per Base64-Decode->Encode-Roundtrip kanonisierten PEM-TEXT -- fuer jeden heute gespeicherten
 # Schluessel (Standard-Encoder liefern immer die kanonische Form) ein No-Op, nur eine per
 # ungenutzten Padding-Bits umkodierte Variante wird auf dieselbe kanonische Form zurueckgefuehrt.
+#
+# 12.12.2026 (A-078-Nachtrag, Parity-Port aus alex-core, siehe docs/ASSUMPTIONS.md A-078 dort):
+# eigene Regex _PEM_BODY statt des wiederverwendeten _PEM_BLOCK unten -- _PEM_BLOCK traegt eine
+# Backreference (\1) zwischen BEGIN/END-Label und matcht deshalb NICHT bei einem (fehlerhaft)
+# verschieden gelabelten PEM. _canonical_key_body_for_hash() will label-UNABHAENGIG sein (das
+# Ausgabelabel ist ohnehin hartcodiert "PUBLIC KEY"), braucht also eine Regex ohne diese
+# Backreference-Kopplung. _PEM_BLOCK selbst bleibt unveraendert fuer normalize_pem() (dort ist die
+# Backreference richtig, weil das Original-Label erhalten werden soll).
 _PEM_BLOCK = re.compile(r"-----BEGIN ([A-Z0-9 ]+)-----(.*?)-----END \1-----", re.S)
+_PEM_BODY = re.compile(r"-----BEGIN [A-Z0-9 ]+-----(.*?)-----END [A-Z0-9 ]+-----", re.S)
 
 
 # 11.12.2026 (externer Kritiker -- echter Fund, Parity zu alex-core): validate=False ignoriert
@@ -104,10 +113,10 @@ _PEM_BLOCK = re.compile(r"-----BEGIN ([A-Z0-9 ]+)-----(.*?)-----END \1-----", re
 # waehrend ein echter PEM-Loader (cryptography/OpenSSL) dasselbe PEM ablehnt. validate=True wirft
 # bei ungueltigen Zeichen, der except-Fallback greift dann wie bisher.
 def _canonical_key_body_for_hash(pem: str) -> str:
-    match = _PEM_BLOCK.match(pem.strip())
+    match = _PEM_BODY.match(pem.strip())
     if not match:
         return pem.replace("\r\n", "\n")
-    body = match.group(2)
+    body = match.group(1)
     compact_body = re.sub(r"\s+", "", body)
     try:
         canonical_body = base64.b64encode(base64.b64decode(compact_body, validate=True)).decode("ascii")
@@ -1181,8 +1190,11 @@ def verify(bundle: dict[str, Any], trusted_key: str | None = None, approval_key:
     if shutil.which("openssl") is None:
         return False, "openssl_unavailable"
     embedded = bundle.get("public_key")
-    # 27.11.2026 (Robustheits-Fund, siehe normalize_pem() oben): alle PEM-Vergleiche unten laufen
-    # gegen die normalisierte Form, embedded selbst bleibt fuer die Signaturpruefung unveraendert.
+    # 27.11.2026 (A-043, Robustheits-Fund, siehe normalize_pem() oben): embedded selbst bleibt fuer
+    # die Signaturpruefung unveraendert. 12.12.2026 (A-078-Nachtrag 2, Parity zu verifyBundleObject()
+    # in verify.ts): der Identitaetsvergleich gegen trusted_key laeuft per same_key_material()
+    # (DER-Bytes) statt normalize_pem() (Text) -- normalized_trusted_key bleibt nur noch fuer den
+    # key_id()-Aufruf stehen.
     normalized_trusted_key = normalize_pem(trusted_key) if trusted_key is not None else None
     # 27.11.2026 (A-043, externer Pruefer -- echter Fund, Parity zu verifyBundleObject() in
     # verify.ts): classification muss VOR jeder schema-spezifischen Pinning-Pruefung feststehen,
@@ -1312,11 +1324,20 @@ def verify(bundle: dict[str, Any], trusted_key: str | None = None, approval_key:
             return False, "missing_approval_attestation"
         if not approval_key:
             return False, "missing_approval_trust_anchor"
-        normalized_approval_key = normalize_pem(approval_key)
+        # 12.12.2026 (A-078-Nachtrag 2, Parity zu verifyBundleObject() in verify.ts): DER-Byte-
+        # Vergleich statt PEM-Text, s. Kommentar bei embedded_matches_trusted oben.
         attestation_public_key = attestation.get("public_key")
         # 09.12.2026 (A-075/A-078-Nachtrag, externer Kritiker): DER-Byte-Vergleich statt PEM-Text/
         # Hash-Text-Vergleich, s. Kommentar bei same_key_material()/_canonical_key_body_for_hash() oben.
-        if not isinstance(attestation_public_key, str) or not same_key_material(attestation_public_key, normalized_approval_key) or attestation.get("signer_key_id") != key_id(normalized_approval_key):
+        # 16.12.2026 (A-078-Rebase-Konfliktaufloesung, Fund): HEAD-Seite referenzierte hier ein in
+        # diesem Funktions-Scope nicht definiertes normalized_approval_key (nur in einer anderen
+        # Funktion weiter unten vorhanden) -- waere ein NameError zur Laufzeit gewesen. Nimmt
+        # stattdessen approval_key direkt (same_key_material normalisiert intern ohnehin selbst).
+        if (
+            not isinstance(attestation_public_key, str)
+            or not same_key_material(attestation_public_key, approval_key)
+            or attestation.get("signer_key_id") != key_id(normalize_pem(approval_key))
+        ):
             return False, "untrusted_approval_signer"
         approval_payload = {key: value for key, value in attestation.items() if key not in ("signature", "public_key", "signer_key_id")}
         if not openssl_verify(approval_key, compact(approval_payload), str(attestation.get("signature", ""))):
@@ -1370,6 +1391,85 @@ def verify_epistemic_gate_binding(bundle: dict[str, Any], trusted_key: str) -> t
     payload = {key: value for key, value in attestation.items() if key not in ("signature", "public_key", "signer_key_id")}
     if not openssl_verify(public_key, compact(payload), str(attestation.get("signature", ""))):
         return False, "invalid_epistemic_gate_signature"
+    return True, None
+
+
+_HEX64 = re.compile(r"^[a-f0-9]{64}$")
+
+
+# 15.12.2026 (externer Kritiker -- echter Fund): verify_validation_attestation()/
+# verify_reviewer_attestation() hatten hier keine Entsprechung, obwohl verifyValidationAttestation()/
+# verifyReviewerAttestation() in verify.ts (diese Datei) sie schon lange definieren -- wer sich auf
+# diesen Python-Pfad verliess, bekam fuer validation_attestation/reviewer_attestation ueberhaupt
+# keine Pruefung. Gleiches Pinning-Niveau wie der bestehende verify_epistemic_gate_binding()
+# oben -- die DER-Byte-Haertung (same_key_material(), siehe alex-core) ist hier bewusst NICHT
+# mitgezogen, das ist der separate, bereits offene A-078-Strang in anderen PRs dieses Repos.
+#
+# 16.12.2026 (externer Kritiker, Nachtrag): der urspruengliche Vergleich war roher Text-/
+# key_id()-Vergleich ohne normalize_pem() -- derselbe Anchor-Schluessel, nur mit anderer
+# Zeilenumbruch-Breite (z.B. 48 statt 64 Spalten) re-exportiert, fiel hier weiterhin auf
+# untrusted_evidence_runner/untrusted_reviewer durch, waehrend verify.ts fuer dieselben zwei
+# Funktionen bereits auf normalizePem()/evidenceSignerKeyId() normalisiert (Commit 90451d6,
+# PR #56). Zwischenfix auf normalize_pem()/key_id(normalisiert) gezogen -- aber das blieb ein
+# reiner TEXT-Vergleich.
+#
+# 17.12.2026 (externer Kritiker, zweiter Nachtrag -- echter Fund): normalize_pem() allein deckt
+# weder Label- noch Padding-Bit-Varianten ab (derselbe DER-Inhalt, z.B. mit "RSA PUBLIC KEY"
+# statt "PUBLIC KEY" gelabelt, oder mit anderen ungenutzten Bits im letzten Base64-Zeichen vor
+# dem Padding re-exportiert) -- und weil der Vergleich ein `or` ist, schlaegt der Text-Vergleich
+# links zuerst fehl und lehnt ab, bevor die key_id()-Seite (die ueber
+# _canonical_key_body_for_hash() bereits label-/padding-unabhaengig waere) ueberhaupt greifen
+# kann. verify.ts nutzt fuer dieselben zwei Funktionen laengst sameKeyMaterial() (DER-Byte-
+# Vergleich, seit Commit b7c153c/A-075), und JEDE andere Pinning-Stelle in dieser Datei
+# (z.B. verify_epistemic_gate_binding() oben) ebenfalls same_key_material() + key_id(trusted_key)
+# -- "gleiches Pinning-Niveau wie jede andere Stelle" war also bisher falsch. Jetzt auf exakt
+# dasselbe, bereits etablierte Muster gezogen.
+def verify_validation_attestation(attestation: dict[str, Any], trusted_key: str, expected_commit: str) -> tuple[bool, str | None]:
+    public_key = attestation.get("public_key")
+    if not isinstance(public_key, str) or not same_key_material(public_key, trusted_key) or attestation.get("signer_key_id") != key_id(trusted_key):
+        return False, "untrusted_evidence_runner"
+    if attestation.get("schema_version") != "validation-attestation@1.0" or attestation.get("repository_commit") != expected_commit:
+        return False, "validation_scope_mismatch"
+    if attestation.get("environment_sha256") != sha256_bytes(canonical_evidence_bytes(attestation.get("environment"))):
+        return False, "environment_hash_mismatch"
+    report_hashes = (attestation.get("stdout_sha256"), attestation.get("stderr_sha256"), attestation.get("report_sha256"))
+    if not all(isinstance(value, str) and _HEX64.match(value) for value in report_hashes):
+        return False, "invalid_report_hash"
+    payload = {key: value for key, value in attestation.items() if key not in ("signature", "public_key", "signer_key_id")}
+    if not openssl_verify(public_key, canonical_evidence_bytes(payload), str(attestation.get("signature", ""))):
+        return False, "invalid_validation_signature"
+    if not attestation.get("passed") or attestation.get("exit_code") != 0:
+        return False, "validation_failed"
+    return True, None
+
+
+# Parity zu verifyReviewerAttestation() in verify.ts, gleicher Fund wie oben. bundle_bytes/
+# validation_bytes muessen die ROHEN Dateibytes sein (nicht aus dem geparsten JSON neu
+# serialisiert), sonst matcht bundle_sha256/validation_attestation_sha256 nie.
+#
+# 17.12.2026: gleicher same_key_material()-Nachtrag wie bei verify_validation_attestation() oben.
+#
+# 17.12.2026 (externer Kritiker, dritter Nachtrag -- echter Fund): schema_version war hier bisher
+# ungeprueft (anders als in verify_validation_attestation() direkt darueber), und nichts verglich
+# den Reviewer-Key gegen den Validation-Signer-Key -- derselbe Schluessel konnte Lauf UND Review
+# signieren, Claim-Ladder=L3 wurde trotzdem gedruckt. validation_public_key ist der bereits gegen
+# seinen eigenen Trust-Anchor verifizierte public_key aus verify_validation_attestation() (vom
+# Caller durchgereicht, s. main() unten) -- Vergleich auf das tatsaechlich signierte Material, nicht
+# auf die CLI-Argumentpfade, sonst waere die Pruefung durch zwei identische Key-Dateien mit
+# unterschiedlichem Pfadnamen umgehbar.
+def verify_reviewer_attestation(attestation: dict[str, Any], trusted_key: str, bundle_bytes: bytes, validation_bytes: bytes, validation_public_key: str) -> tuple[bool, str | None]:
+    public_key = attestation.get("public_key")
+    if not isinstance(public_key, str) or not same_key_material(public_key, trusted_key) or attestation.get("reviewer_key_id") != key_id(trusted_key):
+        return False, "untrusted_reviewer"
+    if attestation.get("schema_version") != "reviewer-attestation@1.0" or attestation.get("bundle_sha256") != sha256_bytes(bundle_bytes) or attestation.get("validation_attestation_sha256") != sha256_bytes(validation_bytes):
+        return False, "review_scope_mismatch"
+    if same_key_material(public_key, validation_public_key):
+        return False, "reviewer_not_independent"
+    payload = {key: value for key, value in attestation.items() if key not in ("signature", "public_key", "reviewer_key_id")}
+    if not openssl_verify(public_key, canonical_evidence_bytes(payload), str(attestation.get("signature", ""))):
+        return False, "invalid_reviewer_signature"
+    if attestation.get("decision") != "approved":
+        return False, "review_rejected"
     return True, None
 
 
@@ -1871,6 +1971,14 @@ def main() -> int:
     # 26.11.2026 (A-043): identisches Muster wie trusted_key/approval_key -- lokale PEM-Datei, kein
     # Netzwerkabruf. purpose=example_evidence in trust_anchor_registry.keys[].
     parser.add_argument("--example-evidence-key", help="Pfad zum oeffentlichen Schluessel des example_evidence-Trust-Ankers (purpose=example_evidence in trust_anchor_registry.keys[]) -- klassifiziert ein damit signiertes Bundle als example_evidence_only statt untrusted_signer, aendert nie das Haupt-Pinning gegen trusted_key.")
+    # 15.12.2026 (externer Kritiker -- Parity-Fund zu argv[5..8] in main() von verify.ts): im
+    # Unterschied zu --example-evidence-key ist dies KEINE rein informative Zusatzpruefung -- ein
+    # vorhandenes --validation-attestation/--reviewer-attestation, das nicht gegen den jeweils
+    # gepinnten Schluessel verifiziert, kippt das Hauptverdikt (exit 3/4), identisch zu verify.ts.
+    parser.add_argument("--validation-attestation", help="Pfad zu einer validation-attestation@1.0-JSON-Datei (ValidationAttestationV1) -- hebt den nachgewiesenen Claim-Ladder auf L2, wenn sie gegen --validation-evidence-key verifiziert.")
+    parser.add_argument("--validation-evidence-key", help="Pfad zum oeffentlichen Schluessel des independent_evidence_runner-Trust-Ankers, gegen den --validation-attestation gepinnt wird.")
+    parser.add_argument("--reviewer-attestation", help="Pfad zu einer reviewer-attestation@1.0-JSON-Datei (ReviewerAttestationV1) -- nur wirksam zusammen mit --validation-attestation, hebt den Claim-Ladder auf L3.")
+    parser.add_argument("--reviewer-key", help="Pfad zum oeffentlichen Schluessel des Reviewer-Trust-Ankers, gegen den --reviewer-attestation gepinnt wird.")
     args = parser.parse_args()
     try:
         with open(args.bundle, encoding="utf-8") as handle:
@@ -1969,6 +2077,40 @@ def main() -> int:
             exit_code = 8
             print("WARNUNG: EXAMPLE EVIDENCE ONLY -- signiert mit dem dedizierten example_evidence-Trust-Anchor-Key (oeffentliche Demo-/Beispiel-Bundles), NICHT mit dem echten evidence_package-Key. Keine echte Evidence.", file=sys.stderr)
         checks = {"signature": "ok", "hash_chain": "ok"}
+        # 15.12.2026 (externer Kritiker -- Parity-Fund zu argv[5..8] in main() von verify.ts):
+        # identische Platzierung VOR den uebrigen Zusatzpruefungen -- ein Fehlschlag hier kippt das
+        # Hauptverdikt (exit 3/4), bevor rfc3161/webauthn/governance ueberhaupt gelaufen sind.
+        if args.validation_attestation:
+            with open(args.validation_attestation, "rb") as handle:
+                validation_bytes = handle.read()
+            validation = json.loads(validation_bytes.decode("utf-8"))
+            evidence_key = ""
+            if args.validation_evidence_key:
+                with open(args.validation_evidence_key, encoding="utf-8") as handle:
+                    evidence_key = handle.read()
+            expected_commit = ((bundle.get("controller_evidence") or {}).get("repository_state") or {}).get("result_commit", "")
+            validation_ok, validation_reason = verify_validation_attestation(validation, evidence_key, expected_commit)
+            if not validation_ok:
+                print(f"Validation verification failed: {validation_reason}", file=sys.stderr)
+                return 3
+            if args.reviewer_attestation:
+                with open(args.bundle, "rb") as handle:
+                    bundle_file_bytes = handle.read()
+                with open(args.reviewer_attestation, encoding="utf-8") as handle:
+                    review = json.load(handle)
+                reviewer_key = ""
+                if args.reviewer_key:
+                    with open(args.reviewer_key, encoding="utf-8") as handle:
+                        reviewer_key = handle.read()
+                review_ok, review_reason = verify_reviewer_attestation(review, reviewer_key, bundle_file_bytes, validation_bytes, validation.get("public_key", ""))
+                if not review_ok:
+                    print(f"Reviewer verification failed: {review_reason}", file=sys.stderr)
+                    return 4
+                print("   independent validation + reviewer signature verified (Claim-Ladder=L3)")
+                checks["independent_reviewer"] = "ok"
+            else:
+                print("   independent validation verified; reviewer signature missing (Claim-Ladder remains L2)")
+                checks["independent_reviewer"] = "validation_only"
         timestamp = bundle.get("rfc3161_timestamp")
         if isinstance(timestamp, dict):
             binding_ok, binding_reason = verify_rfc3161_binding(bundle)
