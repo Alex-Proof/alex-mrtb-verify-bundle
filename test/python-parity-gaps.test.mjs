@@ -100,6 +100,16 @@ test("Python accepts a bundle with receipt_chain_entry attached, identical to th
   assert.deepEqual(withEntry, without, "receipt_chain_entry must not change the verdict");
 });
 
+// 18.12.2026: evidence_proof_levels (core/mrtb/evidenceBundle.server.ts, additive three-tier proof
+// schema) attaches even later than receipt_chain_entry in the real production pipeline -- same bug
+// class as Issue #10 above, found during a deliberate repo-wide sweep for this exact pattern.
+test("Python accepts a bundle with evidence_proof_levels attached, identical to the same bundle without it", () => {
+  const bundle = JSON.parse(readFileSync(fileURLToPath(new URL("../independence/demo-pr-38.json", import.meta.url)), "utf8"));
+  const without = pythonVerifyRaw(bundle);
+  const withLevels = pythonVerifyRaw({ ...bundle, evidence_proof_levels: { schema_version: "evidence-proof-levels@1.0" } });
+  assert.deepEqual(withLevels, without, "evidence_proof_levels must not change the verdict");
+});
+
 // 06.11.2026 (externe Kritik, GitHub-Issue #11): source_start/source_end zaehlen in TS UTF-16-
 // Code-Units, in Python bisher native Codepoints -- bei Zeichen ausserhalb der Basic Multilingual
 // Plane (Emoji) wichen beide Zaehlweisen auseinander.
