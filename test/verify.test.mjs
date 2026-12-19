@@ -388,8 +388,8 @@ test("reviewer signature binds the exact bundle and validation bytes", () => {
     reviewed_at: "2026-08-27T00:02:00Z", bundle_sha256: sha256(bundle), validation_attestation_sha256: sha256(validation) };
   const attestation = { ...payload, reviewer_key_id: evidenceSignerKeyId(pem), public_key: pem,
     signature: sign(null, Buffer.from(canonical(payload)), privateKey).toString("base64") };
-  assert.deepEqual(verifyReviewerAttestation(attestation, pem, bundle, validation), { ok: true });
-  assert.equal(verifyReviewerAttestation(attestation, pem, Buffer.from("changed"), validation).reason, "review_scope_mismatch");
+  assert.deepEqual(verifyReviewerAttestation(attestation, pem, bundle, validation, undefined, "2026-08-27T00:01:00Z"), { ok: true });
+  assert.equal(verifyReviewerAttestation(attestation, pem, Buffer.from("changed"), validation, undefined, "2026-08-27T00:01:00Z").reason, "review_scope_mismatch");
 });
 
 test("verifyReviewerAttestation() erkennt denselben Schluessel trotz anderer Zeilenumbruch-Breite (48 statt 64 Spalten)", () => {
@@ -402,7 +402,7 @@ test("verifyReviewerAttestation() erkennt denselben Schluessel trotz anderer Zei
     reviewed_at: "2026-08-27T00:02:00Z", bundle_sha256: sha256(bundle), validation_attestation_sha256: sha256(validation) };
   const attestation = { ...payload, reviewer_key_id: evidenceSignerKeyId(rewrapped), public_key: rewrapped,
     signature: sign(null, Buffer.from(canonical(payload)), privateKey).toString("base64") };
-  assert.deepEqual(verifyReviewerAttestation(attestation, pem, bundle, validation), { ok: true });
+  assert.deepEqual(verifyReviewerAttestation(attestation, pem, bundle, validation, undefined, "2026-08-27T00:01:00Z"), { ok: true });
 });
 
 test("verifyReviewerAttestation() lehnt einen ANDEREN Schluessel weiterhin ab (kein False-Positive durch die Normalisierung)", () => {

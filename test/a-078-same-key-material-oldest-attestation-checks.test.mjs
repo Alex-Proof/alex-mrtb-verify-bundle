@@ -75,9 +75,9 @@ test("Reviewer Attestation: sameKeyMaterial() laesst einen relabelten, DER-ident
   };
   const relabeledAttestation = { ...originalAttestation, public_key: relabel(signer.publicKey, "RSA PUBLIC KEY") };
 
-  const originalResult = verifyReviewerAttestation(originalAttestation, signer.publicKey, bundleBytes, validationBytes);
+  const originalResult = verifyReviewerAttestation(originalAttestation, signer.publicKey, bundleBytes, validationBytes, undefined, "2025-12-01T00:00:00Z");
   assert.deepEqual(originalResult, { ok: true });
-  assert.throws(() => verifyReviewerAttestation(relabeledAttestation, signer.publicKey, bundleBytes, validationBytes), /wrong tag/i);
+  assert.throws(() => verifyReviewerAttestation(relabeledAttestation, signer.publicKey, bundleBytes, validationBytes, undefined, "2025-12-01T00:00:00Z"), /wrong tag/i);
 });
 
 test("Epistemic Gate Binding: sameKeyMaterial() laesst einen relabelten, DER-identischen Schluessel durch die untrusted_epistemic_gate_signer-Pruefung, Node's verify() wirft danach trotzdem", () => {

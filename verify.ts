@@ -81,13 +81,50 @@ export function verifyValidationAttestation(attestation: ValidationAttestationV1
 // durchgereicht, s. main() unten) -- Vergleich auf das tatsaechlich signierte Material, nicht auf die
 // CLI-Argumentpfade, sonst waere die Pruefung durch zwei identische Key-Dateien mit unterschiedlichem
 // Pfadnamen umgehbar.
-export function verifyReviewerAttestation(attestation: ReviewerAttestationV1, trustedPublicKey: string, bundleBytes: Buffer, validationBytes: Buffer, validationPublicKey: string): { ok: boolean; reason?: string } {
+//
+// 19.12.2026 (externer Kritiker, vierter Nachtrag -- echter Fund): "Still keys, not a principal" --
+// der obige Vergleich deckte nur den Validation-Signer ab. Ein Reviewer-Key, der mit dem
+// Bundle-/Evidence-Anchor (bundleAnchorPublicKey, main()s trustedPublicKey) oder dem
+// Approval-Anchor (approvalAnchorPublicKey) identisch ist, lief unentdeckt als "unabhaengig"
+// durch -- derselbe Akteur haette Bundle signieren/freigeben UND review-approven koennen.
+// Beide sind optional (nicht jedes Bundle hat eine Freigabe/einen separaten Anchor), ein
+// fehlender Anchor wird NICHT als automatischer Pass gewertet, sondern schlicht nicht verglichen.
+//
+// Zusaetzlich: reviewed_at war bisher komplett ungeprueft (ein Datum vor completed_at der
+// Validation ist unmoeglich und deutet auf kaputte Automatisierung/Clock-Skew hin, nicht auf
+// Faelschung -- bundle_sha256/validation_attestation_sha256 verhindern Replay auf ein anderes
+// Bundle bereits). parseStrictIso8601UtcSortKey() nutzt bewusst KEIN Date.parse()/Date-Objekt
+// (siehe Kommentar bei CLAIM_REVIEWED_AT_ISO8601 unten -- Date.parse ist fuer Grenzfaelle
+// implementierungsdefiniert und im Python-Verifier nicht bit-identisch nachbaubar); stattdessen
+// ein fester 23-stelliger Ziffern-Sortierschluessel aus den Regex-Gruppen, in TS und Python
+// identisch konstruierbar.
+const ISO8601_UTC_COMPONENTS = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(?:\.(\d+))?Z$/;
+function parseStrictIso8601UtcSortKey(value: string): string | null {
+  // Bindestriche/Doppelpunkte sind an fixen Positionen, also vor dem Regex-Match entfernbar --
+  // vereinfacht die Gruppen auf reine Ziffernbloecke statt sie beim Zusammenbauen wieder rauszufiltern.
+  const m = ISO8601_UTC_COMPONENTS.exec(value.replace(/[-:]/g, ""));
+  if (!m) return null;
+  const [, y, mo, d, h, mi, s, frac] = m;
+  return `${y}${mo}${d}${h}${mi}${s}${(frac ?? "").padEnd(9, "0").slice(0, 9)}`;
+}
+export function verifyReviewerAttestation(
+  attestation: ReviewerAttestationV1, trustedPublicKey: string, bundleBytes: Buffer, validationBytes: Buffer,
+  validationPublicKey: string, validationCompletedAt: string,
+  bundleAnchorPublicKey?: string, approvalAnchorPublicKey?: string,
+): { ok: boolean; reason?: string } {
   const { signature, public_key, reviewer_key_id, ...payload } = attestation;
   // 09.12.2026 (A-075/A-078-Nachtrag, externer Kritiker): DER-Byte-Vergleich statt PEM-Text/Hash-
   // Text-Vergleich, s. Kommentar bei sameKeyMaterial()/canonicalKeyBodyForHash() unten.
   if (!sameKeyMaterial(public_key, trustedPublicKey) || reviewer_key_id !== evidenceSignerKeyId(trustedPublicKey)) return { ok: false, reason: "untrusted_reviewer" };
   if (attestation.schema_version !== "reviewer-attestation@1.0" || attestation.bundle_sha256 !== sha256(bundleBytes) || attestation.validation_attestation_sha256 !== sha256(validationBytes)) return { ok: false, reason: "review_scope_mismatch" };
-  if (sameKeyMaterial(public_key, validationPublicKey)) return { ok: false, reason: "reviewer_not_independent" };
+  if (sameKeyMaterial(public_key, validationPublicKey)
+    || (bundleAnchorPublicKey !== undefined && sameKeyMaterial(public_key, bundleAnchorPublicKey))
+    || (approvalAnchorPublicKey !== undefined && sameKeyMaterial(public_key, approvalAnchorPublicKey))) {
+    return { ok: false, reason: "reviewer_not_independent" };
+  }
+  const reviewedAtKey = parseStrictIso8601UtcSortKey(attestation.reviewed_at);
+  const completedAtKey = parseStrictIso8601UtcSortKey(validationCompletedAt);
+  if (reviewedAtKey === null || completedAtKey === null || reviewedAtKey < completedAtKey) return { ok: false, reason: "review_timestamp_implausible" };
   if (!verify(null, Buffer.from(canonical(payload)), public_key, Buffer.from(signature, "base64"))) return { ok: false, reason: "invalid_reviewer_signature" };
   if (attestation.decision !== "approved") return { ok: false, reason: "review_rejected" };
   return { ok: true };
@@ -4093,7 +4130,7 @@ async function main() {
     if (argv[7]) {
       const bundleBytes = readFileSync(bundlePath); const review = JSON.parse(readFileSync(argv[7], "utf8")) as ReviewerAttestationV1;
       const reviewerKey = argv[8] ? readFileSync(argv[8], "utf8") : "";
-      const reviewResult = verifyReviewerAttestation(review, reviewerKey, bundleBytes, validationBytes, validation.public_key);
+      const reviewResult = verifyReviewerAttestation(review, reviewerKey, bundleBytes, validationBytes, validation.public_key, validation.completed_at, trustedPublicKey, trustedApprovalPublicKey);
       if (!reviewResult.ok) { console.error(`Reviewer verification failed: ${reviewResult.reason}`); process.exitCode = 4; return; }
       console.log("   independent validation + reviewer signature verified (Claim-Ladder=L3)");
       checks.independent_reviewer = "ok";

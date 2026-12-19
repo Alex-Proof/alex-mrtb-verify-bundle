@@ -89,7 +89,17 @@ function pythonValidation(attestation, trustedKey, expectedCommit) {
 // 17.12.2026 (externer Kritiker, dritter Nachtrag): validationPublicKey ist der bereits gegen seinen
 // eigenen Trust-Anchor verifizierte public_key der Validation-Attestation -- Default "" (kein
 // Validation-Signer bekannt) darf NIE zufaellig mit einem echten Reviewer-Key matchen.
-function pythonReviewer(attestation, trustedKey, bundleText, validationText, validationPublicKey = "") {
+//
+// 19.12.2026 (externer Kritiker, vierter Nachtrag): validationCompletedAt/bundleAnchorPublicKey/
+// approvalAnchorPublicKey ergaenzt (Parity zu verifyReviewerAttestation() in verify.ts). Default
+// "1970-01-01T00:00:00Z" fuer validationCompletedAt haelt bestehende Aufrufe, die die Review-
+// Zeitpruefung gar nicht testen wollen, lauffaehig (jedes reviewed_at in diesen Tests liegt nach
+// 1970). Die beiden Anchor-Keys bleiben null/None, wenn nicht uebergeben -- identisch zu
+// main()s optionalen argv[3]/argv[4].
+function pythonReviewer(
+  attestation, trustedKey, bundleText, validationText, validationPublicKey = "",
+  validationCompletedAt = "1970-01-01T00:00:00Z", bundleAnchorPublicKey = null, approvalAnchorPublicKey = null,
+) {
   const dir = mkdtempSync(join(tmpdir(), "rev-attestation-"));
   const inputPath = join(dir, "input.json");
   writeFileSync(inputPath, JSON.stringify({
@@ -97,6 +107,9 @@ function pythonReviewer(attestation, trustedKey, bundleText, validationText, val
     bundle_b64: Buffer.from(bundleText).toString("base64"),
     validation_b64: Buffer.from(validationText).toString("base64"),
     validation_public_key: validationPublicKey,
+    validation_completed_at: validationCompletedAt,
+    bundle_anchor_public_key: bundleAnchorPublicKey,
+    approval_anchor_public_key: approvalAnchorPublicKey,
   }), "utf8");
   const script = [
     "import importlib.util,json,sys,base64",
@@ -105,7 +118,7 @@ function pythonReviewer(attestation, trustedKey, bundleText, validationText, val
     "d=json.load(open(sys.argv[2],encoding='utf-8'))",
     "bundle_bytes=base64.b64decode(d['bundle_b64'])",
     "validation_bytes=base64.b64decode(d['validation_b64'])",
-    "ok,reason=m.verify_reviewer_attestation(d['attestation'],d['trusted_key'],bundle_bytes,validation_bytes,d['validation_public_key'])",
+    "ok,reason=m.verify_reviewer_attestation(d['attestation'],d['trusted_key'],bundle_bytes,validation_bytes,d['validation_public_key'],d['validation_completed_at'],d['bundle_anchor_public_key'],d['approval_anchor_public_key'])",
     "print(json.dumps({'ok':ok,'reason':reason}))",
   ].join(";");
   const result = spawnSync(process.env.PYTHON ?? "python", ["-c", script, `${verifierDir}/verify.py`, inputPath], { encoding: "utf8" });
@@ -171,12 +184,13 @@ test("reviewer attestation: TS und Python akzeptieren denselben echten Nachweis 
     ...payload, reviewer_key_id: `ed25519:${sha256(pem)}`, public_key: pem,
     signature: sign(null, Buffer.from(canonical(payload)), privateKey).toString("base64"),
   };
+  const completedAt = "2026-08-27T00:01:00Z";
 
-  assert.deepEqual(verifyReviewerAttestation(attestation, pem, bundle, validation, validationPem), { ok: true });
-  assert.deepEqual(pythonReviewer(attestation, pem, "bundle", "validation", validationPem), { ok: true, reason: null });
+  assert.deepEqual(verifyReviewerAttestation(attestation, pem, bundle, validation, validationPem, completedAt), { ok: true });
+  assert.deepEqual(pythonReviewer(attestation, pem, "bundle", "validation", validationPem, completedAt), { ok: true, reason: null });
 
-  assert.equal(verifyReviewerAttestation(attestation, pem, Buffer.from("changed"), validation, validationPem).reason, "review_scope_mismatch");
-  assert.equal(pythonReviewer(attestation, pem, "changed", "validation", validationPem).reason, "review_scope_mismatch");
+  assert.equal(verifyReviewerAttestation(attestation, pem, Buffer.from("changed"), validation, validationPem, completedAt).reason, "review_scope_mismatch");
+  assert.equal(pythonReviewer(attestation, pem, "changed", "validation", validationPem, completedAt).reason, "review_scope_mismatch");
 });
 
 // 17.12.2026 (externer Kritiker, dritter Nachtrag -- echter Fund, c2): verifyReviewerAttestation()
@@ -200,6 +214,123 @@ test("reviewer attestation: Selbst-Review (gleicher Schluessel wie Validation) w
   // validationPublicKey === pem: derselbe Schluessel hat (fiktiv) Lauf UND Review signiert.
   assert.equal(verifyReviewerAttestation(attestation, pem, bundle, validation, pem).reason, "reviewer_not_independent");
   assert.equal(pythonReviewer(attestation, pem, "bundle", "validation", pem).reason, "reviewer_not_independent");
+});
+
+// 19.12.2026 (externer Kritiker, vierter Nachtrag -- echter Fund): "Still keys, not a principal" --
+// der obige Vergleich deckte nur den Validation-Signer ab. Reviewer-Key == Bundle-/Evidence-Anchor
+// (main()s trustedPublicKey/argv[3]) lief bisher unentdeckt durch: derselbe Akteur, der das gesamte
+// Bundle signiert, haette sich selbst als "unabhaengigen" Reviewer eintragen koennen.
+test("reviewer attestation: Reviewer-Key == Bundle-/Evidence-Anchor-Key wird in TS UND Python abgelehnt (reviewer_not_independent)", () => {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const pem = publicKey.export({ type: "spki", format: "pem" }).toString();
+  const { publicKey: validationPublicKeyObj } = generateKeyPairSync("ed25519");
+  const validationPem = validationPublicKeyObj.export({ type: "spki", format: "pem" }).toString();
+  const bundle = Buffer.from("bundle"); const validation = Buffer.from("validation");
+  const payload = {
+    schema_version: "reviewer-attestation@1.0", reviewer_id: "reviewer-server-1", decision: "approved",
+    reviewed_at: "2026-08-27T00:02:00Z", bundle_sha256: sha256(bundle), validation_attestation_sha256: sha256(validation),
+  };
+  const attestation = {
+    ...payload, reviewer_key_id: `ed25519:${sha256(pem)}`, public_key: pem,
+    signature: sign(null, Buffer.from(canonical(payload)), privateKey).toString("base64"),
+  };
+
+  // bundleAnchorPublicKey === pem: der Reviewer-Key ist derselbe wie der Bundle-eigene Signier-Anchor.
+  assert.equal(
+    verifyReviewerAttestation(attestation, pem, bundle, validation, validationPem, "2026-08-27T00:01:00Z", pem).reason,
+    "reviewer_not_independent",
+  );
+  assert.equal(
+    pythonReviewer(attestation, pem, "bundle", "validation", validationPem, "2026-08-27T00:01:00Z", pem).reason,
+    "reviewer_not_independent",
+  );
+});
+
+// 19.12.2026 (externer Kritiker, vierter Nachtrag -- echter Fund): dieselbe Luecke fuer den
+// Approval-Anchor (trustedApprovalPublicKey/argv[4]) -- der Freigebende haette sich sonst ebenso
+// selbst als Reviewer eintragen koennen.
+test("reviewer attestation: Reviewer-Key == Approval-Anchor-Key wird in TS UND Python abgelehnt (reviewer_not_independent)", () => {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const pem = publicKey.export({ type: "spki", format: "pem" }).toString();
+  const { publicKey: validationPublicKeyObj } = generateKeyPairSync("ed25519");
+  const validationPem = validationPublicKeyObj.export({ type: "spki", format: "pem" }).toString();
+  const bundle = Buffer.from("bundle"); const validation = Buffer.from("validation");
+  const payload = {
+    schema_version: "reviewer-attestation@1.0", reviewer_id: "reviewer-server-1", decision: "approved",
+    reviewed_at: "2026-08-27T00:02:00Z", bundle_sha256: sha256(bundle), validation_attestation_sha256: sha256(validation),
+  };
+  const attestation = {
+    ...payload, reviewer_key_id: `ed25519:${sha256(pem)}`, public_key: pem,
+    signature: sign(null, Buffer.from(canonical(payload)), privateKey).toString("base64"),
+  };
+
+  assert.equal(
+    verifyReviewerAttestation(attestation, pem, bundle, validation, validationPem, "2026-08-27T00:01:00Z", undefined, pem).reason,
+    "reviewer_not_independent",
+  );
+  assert.equal(
+    pythonReviewer(attestation, pem, "bundle", "validation", validationPem, "2026-08-27T00:01:00Z", null, pem).reason,
+    "reviewer_not_independent",
+  );
+});
+
+// 19.12.2026 (externer Kritiker, vierter Nachtrag -- echter Fund): reviewed_at vor completed_at der
+// Validation ist unmoeglich (Review kann nicht vor dem Lauf stattgefunden haben, den es bewertet).
+// bundle_sha256/validation_attestation_sha256 verhindern Replay auf ein anderes Bundle bereits --
+// dieser Check faengt eine kaputte/skriptgesteuerte "Review" ab, die blind einen fixen/alten
+// Zeitstempel mitsigniert, nicht eine Signaturfaelschung.
+test("reviewer attestation: reviewed_at vor completed_at der Validation wird in TS UND Python abgelehnt (review_timestamp_implausible)", () => {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const pem = publicKey.export({ type: "spki", format: "pem" }).toString();
+  const { publicKey: validationPublicKeyObj } = generateKeyPairSync("ed25519");
+  const validationPem = validationPublicKeyObj.export({ type: "spki", format: "pem" }).toString();
+  const bundle = Buffer.from("bundle"); const validation = Buffer.from("validation");
+  const payload = {
+    schema_version: "reviewer-attestation@1.0", reviewer_id: "reviewer-server-1", decision: "approved",
+    reviewed_at: "1999-01-01T00:00:00Z", bundle_sha256: sha256(bundle), validation_attestation_sha256: sha256(validation),
+  };
+  const attestation = {
+    ...payload, reviewer_key_id: `ed25519:${sha256(pem)}`, public_key: pem,
+    signature: sign(null, Buffer.from(canonical(payload)), privateKey).toString("base64"),
+  };
+  const completedAt = "2026-08-27T00:01:00Z"; // liegt NACH dem 1999er reviewed_at oben.
+
+  assert.equal(
+    verifyReviewerAttestation(attestation, pem, bundle, validation, validationPem, completedAt).reason,
+    "review_timestamp_implausible",
+  );
+  assert.equal(
+    pythonReviewer(attestation, pem, "bundle", "validation", validationPem, completedAt).reason,
+    "review_timestamp_implausible",
+  );
+});
+
+// 19.12.2026 (externer Kritiker, vierter Nachtrag, c5): reviewed_at ohne strenges ISO8601-UTC-Z-
+// Format (hier: ohne 'Z', vom lockeren Date.parse akzeptiert, vom strikten Sortierschluessel nicht)
+// muss fail-closed abgelehnt werden statt stillschweigend durchzulaufen.
+test("reviewer attestation: reviewed_at ohne striktes ISO8601-Z-Format wird in TS UND Python abgelehnt (review_timestamp_implausible)", () => {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const pem = publicKey.export({ type: "spki", format: "pem" }).toString();
+  const { publicKey: validationPublicKeyObj } = generateKeyPairSync("ed25519");
+  const validationPem = validationPublicKeyObj.export({ type: "spki", format: "pem" }).toString();
+  const bundle = Buffer.from("bundle"); const validation = Buffer.from("validation");
+  const payload = {
+    schema_version: "reviewer-attestation@1.0", reviewer_id: "reviewer-server-1", decision: "approved",
+    reviewed_at: "2026-08-27T00:02:00", bundle_sha256: sha256(bundle), validation_attestation_sha256: sha256(validation),
+  };
+  const attestation = {
+    ...payload, reviewer_key_id: `ed25519:${sha256(pem)}`, public_key: pem,
+    signature: sign(null, Buffer.from(canonical(payload)), privateKey).toString("base64"),
+  };
+
+  assert.equal(
+    verifyReviewerAttestation(attestation, pem, bundle, validation, validationPem, "2026-08-27T00:01:00Z").reason,
+    "review_timestamp_implausible",
+  );
+  assert.equal(
+    pythonReviewer(attestation, pem, "bundle", "validation", validationPem, "2026-08-27T00:01:00Z").reason,
+    "review_timestamp_implausible",
+  );
 });
 
 // 17.12.2026 (externer Kritiker, dritter Nachtrag -- echter Fund, c3): schema_version war bisher
@@ -283,7 +414,7 @@ test("reviewer attestation: Python akzeptiert denselben Ankerschluessel nach 48-
     signature: sign(null, Buffer.from(canonical(payload)), privateKey).toString("base64"),
   };
 
-  assert.deepEqual(pythonReviewer(attestation, rewrappedPem, "bundle", "validation"), { ok: true, reason: null });
+  assert.deepEqual(pythonReviewer(attestation, rewrappedPem, "bundle", "validation", "", "2026-08-27T00:01:00Z"), { ok: true, reason: null });
 });
 
 // 17.12.2026 (externer Kritiker, zweiter Nachtrag -- echter Fund): der 48-Spalten-Rewrap-Fix
@@ -346,8 +477,8 @@ test("reviewer attestation: TS und Python akzeptieren einen anders gelabelten An
     signature: sign(null, Buffer.from(canonical(payload)), privateKey).toString("base64"),
   };
 
-  assert.deepEqual(verifyReviewerAttestation(attestation, relabeledTrustedKey, bundle, validation), { ok: true });
-  assert.deepEqual(pythonReviewer(attestation, relabeledTrustedKey, "bundle", "validation"), { ok: true, reason: null });
+  assert.deepEqual(verifyReviewerAttestation(attestation, relabeledTrustedKey, bundle, validation, "", "2026-08-27T00:01:00Z"), { ok: true });
+  assert.deepEqual(pythonReviewer(attestation, relabeledTrustedKey, "bundle", "validation", "", "2026-08-27T00:01:00Z"), { ok: true, reason: null });
 });
 
 test("reviewer attestation: TS und Python akzeptieren einen Anchor-Schluessel mit anderem Padding-Bit (identisches DER)", () => {
@@ -365,8 +496,8 @@ test("reviewer attestation: TS und Python akzeptieren einen Anchor-Schluessel mi
     signature: sign(null, Buffer.from(canonical(payload)), privateKey).toString("base64"),
   };
 
-  assert.deepEqual(verifyReviewerAttestation(attestation, paddingVariantTrustedKey, bundle, validation), { ok: true });
-  assert.deepEqual(pythonReviewer(attestation, paddingVariantTrustedKey, "bundle", "validation"), { ok: true, reason: null });
+  assert.deepEqual(verifyReviewerAttestation(attestation, paddingVariantTrustedKey, bundle, validation, "", "2026-08-27T00:01:00Z"), { ok: true });
+  assert.deepEqual(pythonReviewer(attestation, paddingVariantTrustedKey, "bundle", "validation", "", "2026-08-27T00:01:00Z"), { ok: true, reason: null });
 });
 
 // 17.12.2026 (externer Kritiker, dritter Nachtrag, c4 -- echte End-to-End-Lücke geschlossen):
@@ -516,4 +647,69 @@ test("E2E (echter Kindprozess, TS UND Python): main() akzeptiert ZWEI Personen (
   ], { cwd: verifierDir, encoding: "utf8" });
   assert.equal(python.status, 0, `Python exit code, stderr=${python.stderr}`);
   assert.match(python.stdout, /Claim-Ladder=L3/);
+});
+
+// 19.12.2026 (externer Kritiker, vierter Nachtrag -- echter Fund): identischer E2E-Beweis wie beim
+// Selbst-Review-Test oben, aber fuer die neue Luecke -- hier signiert NICHT der Validation-Runner,
+// sondern der Bundle-/Evidence-Anchor selbst auch die Review (ueber die echten CLI-Argumente, kein
+// direkter Funktionsaufruf).
+test("E2E (echter Kindprozess, TS UND Python): main() lehnt Reviewer == Bundle-Anchor ueber die echten CLI-Argumente ab (exit 4, reviewer_not_independent), kein 'Claim-Ladder=L3'", () => {
+  const dir = mkdtempSync(join(tmpdir(), "e2e-reviewer-bundle-anchor-collision-"));
+  const bundleSigner = generateKeyPairSync("ed25519", { privateKeyEncoding: { format: "pem", type: "pkcs8" }, publicKeyEncoding: { format: "pem", type: "spki" } });
+  const validationSigner = generateKeyPairSync("ed25519", { privateKeyEncoding: { format: "pem", type: "pkcs8" }, publicKeyEncoding: { format: "pem", type: "spki" } });
+
+  const events = [ev("memory_write:", { entry_id: "e1", actual_agent_id: "a1", provenance_agent_id: "a1", actual_source_hash: "h1", provenance_source_hash: "h1" })];
+  const bundlePayload = {
+    bundle_id: "e2e-reviewer-bundle-anchor-collision-bundle", capability: "memory.provenance.attached@1.0", run_id: "run-1",
+    claim_ladder: "L0", executed_at: "2026-08-27T00:00:00Z", trace_events: events, trace_hash_chain: buildHashChain(events),
+    outcome: "verified",
+  };
+  const bundleSignature = sign(null, Buffer.from(JSON.stringify(bundlePayload)), bundleSigner.privateKey).toString("base64");
+  const bundle = { ...bundlePayload, public_key: bundleSigner.publicKey, signature: bundleSignature };
+
+  const environment = { image_digest: `node@sha256:${"a".repeat(64)}`, network: "none" };
+  const validationPayload = {
+    schema_version: "validation-attestation@1.0", producer: "independent_evidence_runner", repository_commit: "",
+    environment, environment_sha256: sha256(canonical(environment)), started_at: "2026-08-27T00:00:00Z", completed_at: "2026-08-27T00:01:00Z",
+    duration_ms: 60000, exit_code: 0, passed: true, stdout_sha256: "b".repeat(64), stderr_sha256: "c".repeat(64), report_sha256: "d".repeat(64),
+  };
+  const validation = {
+    ...validationPayload, signer_key_id: `ed25519:${sha256(validationSigner.publicKey)}`, public_key: validationSigner.publicKey,
+    signature: sign(null, Buffer.from(canonical(validationPayload)), validationSigner.privateKey).toString("base64"),
+  };
+
+  const bundlePath = join(dir, "bundle.json"); writeFileSync(bundlePath, JSON.stringify(bundle), "utf8");
+  const trustedKeyPath = join(dir, "trusted-key.pem"); writeFileSync(trustedKeyPath, bundleSigner.publicKey, "utf8");
+  const validationPath = join(dir, "validation.json"); writeFileSync(validationPath, JSON.stringify(validation), "utf8");
+  const validationKeyPath = join(dir, "validation-key.pem"); writeFileSync(validationKeyPath, validationSigner.publicKey, "utf8");
+
+  const bundleBytesOnDisk = Buffer.from(JSON.stringify(bundle), "utf8");
+  const validationBytesOnDisk = Buffer.from(JSON.stringify(validation), "utf8");
+  const reviewPayload = {
+    schema_version: "reviewer-attestation@1.0", reviewer_id: "reviewer-server-1", decision: "approved",
+    reviewed_at: "2026-08-27T00:02:00Z", bundle_sha256: sha256(bundleBytesOnDisk), validation_attestation_sha256: sha256(validationBytesOnDisk),
+  };
+  // DER BUNDLE-SIGNER (trustedKeyPath, argv[3]) signiert hier auch die Review -- fiktive Selbst-
+  // Freigabe des Bundle-Erzeugers, nicht des Validation-Runners.
+  const review = {
+    ...reviewPayload, reviewer_key_id: `ed25519:${sha256(bundleSigner.publicKey)}`, public_key: bundleSigner.publicKey,
+    signature: sign(null, Buffer.from(canonical(reviewPayload)), bundleSigner.privateKey).toString("base64"),
+  };
+  const reviewPath = join(dir, "review.json"); writeFileSync(reviewPath, JSON.stringify(review), "utf8");
+
+  const node = spawnSync("node", [
+    "dist/verify.js", bundlePath, trustedKeyPath, trustedKeyPath, validationPath, validationKeyPath, reviewPath, trustedKeyPath,
+  ], { cwd: verifierDir, encoding: "utf8" });
+  assert.equal(node.status, 4, `TS exit code, stderr=${node.stderr}`);
+  assert.match(node.stderr, /Reviewer verification failed: reviewer_not_independent/);
+  assert.doesNotMatch(node.stdout, /Claim-Ladder=L3/);
+
+  const python = spawnSync(process.env.PYTHON ?? "python", [
+    "verify.py", bundlePath, trustedKeyPath, trustedKeyPath,
+    "--validation-attestation", validationPath, "--validation-evidence-key", validationKeyPath,
+    "--reviewer-attestation", reviewPath, "--reviewer-key", trustedKeyPath,
+  ], { cwd: verifierDir, encoding: "utf8" });
+  assert.equal(python.status, 4, `Python exit code, stderr=${python.stderr}`);
+  assert.match(python.stderr, /Reviewer verification failed: reviewer_not_independent/);
+  assert.doesNotMatch(python.stdout, /Claim-Ladder=L3/);
 });

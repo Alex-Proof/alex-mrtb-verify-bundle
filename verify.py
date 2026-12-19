@@ -1457,14 +1457,50 @@ def verify_validation_attestation(attestation: dict[str, Any], trusted_key: str,
 # Caller durchgereicht, s. main() unten) -- Vergleich auf das tatsaechlich signierte Material, nicht
 # auf die CLI-Argumentpfade, sonst waere die Pruefung durch zwei identische Key-Dateien mit
 # unterschiedlichem Pfadnamen umgehbar.
-def verify_reviewer_attestation(attestation: dict[str, Any], trusted_key: str, bundle_bytes: bytes, validation_bytes: bytes, validation_public_key: str) -> tuple[bool, str | None]:
+#
+# 19.12.2026 (externer Kritiker, vierter Nachtrag -- echter Fund, Parity zu verify.ts): "Still keys,
+# not a principal" -- der obige Vergleich deckte nur den Validation-Signer ab. Ein Reviewer-Key,
+# der mit dem Bundle-/Evidence-Anchor (bundle_anchor_public_key, trusted_key aus main()) oder dem
+# Approval-Anchor (approval_anchor_public_key) identisch ist, lief unentdeckt als "unabhaengig"
+# durch. Beide optional, ein fehlender Anchor wird nicht verglichen, nicht automatisch bestanden.
+#
+# Zusaetzlich: reviewed_at war ungeprueft (ein Datum vor completed_at der Validation ist unmoeglich,
+# bundle_sha256/validation_attestation_sha256 verhindern Replay auf ein anderes Bundle bereits).
+# _iso8601_utc_sort_key() baut bewusst KEIN datetime-Objekt (dieses Modul importiert datetime gar
+# nicht) -- stattdessen denselben festen 23-stelligen Ziffern-Sortierschluessel wie
+# parseStrictIso8601UtcSortKey() in verify.ts, damit beide Verifier bei identischem Input identisch
+# urteilen.
+_ISO8601_UTC_COMPONENTS = re.compile(r"^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(?:\.(\d+))?Z$")
+
+
+def _iso8601_utc_sort_key(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    m = _ISO8601_UTC_COMPONENTS.match(re.sub(r"[-:]", "", value))
+    if not m:
+        return None
+    y, mo, d, h, mi, s, frac = m.groups()
+    return f"{y}{mo}{d}{h}{mi}{s}{(frac or '').ljust(9, '0')[:9]}"
+
+
+def verify_reviewer_attestation(
+    attestation: dict[str, Any], trusted_key: str, bundle_bytes: bytes, validation_bytes: bytes,
+    validation_public_key: str, validation_completed_at: str,
+    bundle_anchor_public_key: str | None = None, approval_anchor_public_key: str | None = None,
+) -> tuple[bool, str | None]:
     public_key = attestation.get("public_key")
     if not isinstance(public_key, str) or not same_key_material(public_key, trusted_key) or attestation.get("reviewer_key_id") != key_id(trusted_key):
         return False, "untrusted_reviewer"
     if attestation.get("schema_version") != "reviewer-attestation@1.0" or attestation.get("bundle_sha256") != sha256_bytes(bundle_bytes) or attestation.get("validation_attestation_sha256") != sha256_bytes(validation_bytes):
         return False, "review_scope_mismatch"
-    if same_key_material(public_key, validation_public_key):
+    if (same_key_material(public_key, validation_public_key)
+            or (bundle_anchor_public_key is not None and same_key_material(public_key, bundle_anchor_public_key))
+            or (approval_anchor_public_key is not None and same_key_material(public_key, approval_anchor_public_key))):
         return False, "reviewer_not_independent"
+    reviewed_at_key = _iso8601_utc_sort_key(attestation.get("reviewed_at"))
+    completed_at_key = _iso8601_utc_sort_key(validation_completed_at)
+    if reviewed_at_key is None or completed_at_key is None or reviewed_at_key < completed_at_key:
+        return False, "review_timestamp_implausible"
     payload = {key: value for key, value in attestation.items() if key not in ("signature", "public_key", "reviewer_key_id")}
     if not openssl_verify(public_key, canonical_evidence_bytes(payload), str(attestation.get("signature", ""))):
         return False, "invalid_reviewer_signature"
@@ -2102,7 +2138,10 @@ def main() -> int:
                 if args.reviewer_key:
                     with open(args.reviewer_key, encoding="utf-8") as handle:
                         reviewer_key = handle.read()
-                review_ok, review_reason = verify_reviewer_attestation(review, reviewer_key, bundle_file_bytes, validation_bytes, validation.get("public_key", ""))
+                review_ok, review_reason = verify_reviewer_attestation(
+                    review, reviewer_key, bundle_file_bytes, validation_bytes, validation.get("public_key", ""),
+                    validation.get("completed_at", ""), trusted, approval,
+                )
                 if not review_ok:
                     print(f"Reviewer verification failed: {review_reason}", file=sys.stderr)
                     return 4
