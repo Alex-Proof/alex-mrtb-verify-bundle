@@ -60,12 +60,28 @@ export function canonicalEvidenceJson(value: unknown): string {
 
 function sha256(value: string | Buffer): string { return createHash("sha256").update(value).digest("hex"); }
 
-export function verifyValidationAttestation(attestation: ValidationAttestationV1, trustedPublicKey: string, expectedCommit: string): { ok: boolean; reason?: string } {
+// 20.12.2026 (externer Kritiker, fuenfter Nachtrag -- echter Fund): bundleAnchorPublicKey/
+// approvalAnchorPublicKey ergaenzt. Bisher verglich NUR verifyReviewerAttestation() den
+// jeweiligen Signer-Key gegen die Bundle-/Approval-Anchors -- der Validation-Runner-Key selbst
+// war nie gegen diese Anchors geprueft. Ein Akteur C, der Bundle UND Freigabe signiert, konnte
+// denselben Schluessel unentdeckt auch als "unabhaengigen" independent_evidence_runner einsetzen:
+// B (ein echt unabhaengiger Reviewer) prueft nur, dass SEIN Key von Bundle/Approval/Validation
+// abweicht -- nicht, dass die Validation selbst unabhaengig von C war. Claim-Ladder=L3 wurde
+// trotzdem gedruckt. Gleiches optionales Verhalten wie beim Reviewer-Gate: ein fehlender Anchor
+// wird nicht automatisch bestanden, sondern schlicht nicht verglichen.
+export function verifyValidationAttestation(
+  attestation: ValidationAttestationV1, trustedPublicKey: string, expectedCommit: string,
+  bundleAnchorPublicKey?: string, approvalAnchorPublicKey?: string,
+): { ok: boolean; reason?: string } {
   const { signature, public_key, signer_key_id, ...payload } = attestation;
   // 09.12.2026 (A-075/A-078-Nachtrag, externer Kritiker): DER-Byte-Vergleich statt PEM-Text/Hash-
   // Text-Vergleich, s. Kommentar bei sameKeyMaterial()/canonicalKeyBodyForHash() unten.
   if (!sameKeyMaterial(public_key, trustedPublicKey) || signer_key_id !== evidenceSignerKeyId(trustedPublicKey)) return { ok: false, reason: "untrusted_evidence_runner" };
   if (attestation.schema_version !== "validation-attestation@1.0" || attestation.repository_commit !== expectedCommit) return { ok: false, reason: "validation_scope_mismatch" };
+  if ((bundleAnchorPublicKey !== undefined && sameKeyMaterial(public_key, bundleAnchorPublicKey))
+    || (approvalAnchorPublicKey !== undefined && sameKeyMaterial(public_key, approvalAnchorPublicKey))) {
+    return { ok: false, reason: "validation_runner_not_independent" };
+  }
   if (attestation.environment_sha256 !== sha256(canonical(attestation.environment))) return { ok: false, reason: "environment_hash_mismatch" };
   if (![attestation.stdout_sha256, attestation.stderr_sha256, attestation.report_sha256].every(h => /^[a-f0-9]{64}$/.test(h))) return { ok: false, reason: "invalid_report_hash" };
   if (!verify(null, Buffer.from(canonical(payload)), public_key, Buffer.from(signature, "base64"))) return { ok: false, reason: "invalid_validation_signature" };
@@ -99,12 +115,37 @@ export function verifyValidationAttestation(attestation: ValidationAttestationV1
 // ein fester 23-stelliger Ziffern-Sortierschluessel aus den Regex-Gruppen, in TS und Python
 // identisch konstruierbar.
 const ISO8601_UTC_COMPONENTS = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(?:\.(\d+))?Z$/;
+// 20.12.2026 (externer Kritiker, fuenfter Nachtrag -- echter Fund): die Regex oben pruefte nur die
+// ZIFFERNFORM (zwei Ziffern je Feld), nie den WERTEBEREICH -- "2026-99-99T99:99:99Z" bestand die
+// Regex und lieferte einen Sortierschluessel, der groesser als jedes reale completed_at ist, womit
+// die reviewed_at>=completed_at-Plausibilitaetspruefung fuer jeden kalendarisch unmoeglichen Wert
+// trivial erfuellt war. isValidIso8601UtcComponents() validiert zusaetzlich Monat (01-12), Tag
+// (abhaengig von Monat/Schaltjahr), Stunde (00-23) und Minute (00-59); Sekunde bleibt bis 60
+// zugelassen (Schaltsekunde, wie zuvor unbeschraenkt). Bewusst kein Date.parse()/Date-Objekt (s.
+// Kommentar bei CLAIM_REVIEWED_AT_ISO8601 unten) -- reine Ganzzahl-Arithmetik, in Python
+// bit-identisch nachbaubar.
+function isLeapYear(year: number): boolean {
+  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+}
+function daysInMonth(year: number, month: number): number {
+  const days = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  return month === 2 && isLeapYear(year) ? 29 : days[month - 1];
+}
+function isValidIso8601UtcComponents(year: number, month: number, day: number, hour: number, minute: number, second: number): boolean {
+  if (month < 1 || month > 12) return false;
+  if (day < 1 || day > daysInMonth(year, month)) return false;
+  if (hour > 23) return false;
+  if (minute > 59) return false;
+  if (second > 60) return false;
+  return true;
+}
 function parseStrictIso8601UtcSortKey(value: string): string | null {
   // Bindestriche/Doppelpunkte sind an fixen Positionen, also vor dem Regex-Match entfernbar --
   // vereinfacht die Gruppen auf reine Ziffernbloecke statt sie beim Zusammenbauen wieder rauszufiltern.
   const m = ISO8601_UTC_COMPONENTS.exec(value.replace(/[-:]/g, ""));
   if (!m) return null;
   const [, y, mo, d, h, mi, s, frac] = m;
+  if (!isValidIso8601UtcComponents(Number(y), Number(mo), Number(d), Number(h), Number(mi), Number(s))) return null;
   return `${y}${mo}${d}${h}${mi}${s}${(frac ?? "").padEnd(9, "0").slice(0, 9)}`;
 }
 export function verifyReviewerAttestation(
@@ -4125,7 +4166,7 @@ async function main() {
     const validation = JSON.parse(validationBytes.toString("utf8")) as ValidationAttestationV1;
     const evidenceKey = argv[6] ? readFileSync(argv[6], "utf8") : "";
     const expectedCommit = bundle.controller_evidence?.repository_state?.result_commit ?? "";
-    const validationResult = verifyValidationAttestation(validation, evidenceKey, expectedCommit);
+    const validationResult = verifyValidationAttestation(validation, evidenceKey, expectedCommit, trustedPublicKey, trustedApprovalPublicKey);
     if (!validationResult.ok) { console.error(`Validation verification failed: ${validationResult.reason}`); process.exitCode = 3; return; }
     if (argv[7]) {
       const bundleBytes = readFileSync(bundlePath); const review = JSON.parse(readFileSync(argv[7], "utf8")) as ReviewerAttestationV1;

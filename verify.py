@@ -1424,12 +1424,28 @@ _HEX64 = re.compile(r"^[a-f0-9]{64}$")
 # (z.B. verify_epistemic_gate_binding() oben) ebenfalls same_key_material() + key_id(trusted_key)
 # -- "gleiches Pinning-Niveau wie jede andere Stelle" war also bisher falsch. Jetzt auf exakt
 # dasselbe, bereits etablierte Muster gezogen.
-def verify_validation_attestation(attestation: dict[str, Any], trusted_key: str, expected_commit: str) -> tuple[bool, str | None]:
+# 20.12.2026 (externer Kritiker, fuenfter Nachtrag -- echter Fund, Parity zu verify.ts):
+# bundle_anchor_public_key/approval_anchor_public_key ergaenzt. Bisher verglich NUR
+# verify_reviewer_attestation() den jeweiligen Signer-Key gegen die Bundle-/Approval-Anchors --
+# der Validation-Runner-Key selbst war nie gegen diese Anchors geprueft. Ein Akteur C, der Bundle
+# UND Freigabe signiert, konnte denselben Schluessel unentdeckt auch als "unabhaengigen"
+# independent_evidence_runner einsetzen: B (ein echt unabhaengiger Reviewer) prueft nur, dass
+# SEIN Key von Bundle/Approval/Validation abweicht -- nicht, dass die Validation selbst
+# unabhaengig von C war. Claim-Ladder=L3 wurde trotzdem gedruckt. Gleiches optionales Verhalten
+# wie beim Reviewer-Gate: ein fehlender Anchor wird nicht automatisch bestanden, sondern schlicht
+# nicht verglichen.
+def verify_validation_attestation(
+    attestation: dict[str, Any], trusted_key: str, expected_commit: str,
+    bundle_anchor_public_key: str | None = None, approval_anchor_public_key: str | None = None,
+) -> tuple[bool, str | None]:
     public_key = attestation.get("public_key")
     if not isinstance(public_key, str) or not same_key_material(public_key, trusted_key) or attestation.get("signer_key_id") != key_id(trusted_key):
         return False, "untrusted_evidence_runner"
     if attestation.get("schema_version") != "validation-attestation@1.0" or attestation.get("repository_commit") != expected_commit:
         return False, "validation_scope_mismatch"
+    if (bundle_anchor_public_key is not None and same_key_material(public_key, bundle_anchor_public_key)) \
+            or (approval_anchor_public_key is not None and same_key_material(public_key, approval_anchor_public_key)):
+        return False, "validation_runner_not_independent"
     if attestation.get("environment_sha256") != sha256_bytes(canonical_evidence_bytes(attestation.get("environment"))):
         return False, "environment_hash_mismatch"
     report_hashes = (attestation.get("stdout_sha256"), attestation.get("stderr_sha256"), attestation.get("report_sha256"))
@@ -1473,6 +1489,37 @@ def verify_validation_attestation(attestation: dict[str, Any], trusted_key: str,
 _ISO8601_UTC_COMPONENTS = re.compile(r"^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(?:\.(\d+))?Z$")
 
 
+# 20.12.2026 (externer Kritiker, fuenfter Nachtrag -- echter Fund, Parity zu verify.ts): die Regex
+# oben pruefte nur die ZIFFERNFORM, nie den WERTEBEREICH -- "2026-99-99T99:99:99Z" bestand sie und
+# lieferte einen Sortierschluessel groesser als jedes reale completed_at, womit die
+# reviewed_at>=completed_at-Pruefung fuer jeden kalendarisch unmoeglichen Wert trivial erfuellt
+# war. _is_valid_iso8601_utc_components() validiert zusaetzlich Monat (01-12), Tag (abhaengig von
+# Monat/Schaltjahr), Stunde (00-23) und Minute (00-59); Sekunde bleibt bis 60 zugelassen
+# (Schaltsekunde, wie zuvor unbeschraenkt). Bewusst reine Ganzzahl-Arithmetik, kein
+# datetime-Objekt -- identisch zu isValidIso8601UtcComponents() in verify.ts.
+def _is_leap_year(year: int) -> bool:
+    return (year % 4 == 0 and year % 100 != 0) or year % 400 == 0
+
+
+def _days_in_month(year: int, month: int) -> int:
+    days = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    return 29 if month == 2 and _is_leap_year(year) else days[month - 1]
+
+
+def _is_valid_iso8601_utc_components(year: int, month: int, day: int, hour: int, minute: int, second: int) -> bool:
+    if month < 1 or month > 12:
+        return False
+    if day < 1 or day > _days_in_month(year, month):
+        return False
+    if hour > 23:
+        return False
+    if minute > 59:
+        return False
+    if second > 60:
+        return False
+    return True
+
+
 def _iso8601_utc_sort_key(value: Any) -> str | None:
     if not isinstance(value, str):
         return None
@@ -1480,6 +1527,8 @@ def _iso8601_utc_sort_key(value: Any) -> str | None:
     if not m:
         return None
     y, mo, d, h, mi, s, frac = m.groups()
+    if not _is_valid_iso8601_utc_components(int(y), int(mo), int(d), int(h), int(mi), int(s)):
+        return None
     return f"{y}{mo}{d}{h}{mi}{s}{(frac or '').ljust(9, '0')[:9]}"
 
 
@@ -2125,7 +2174,7 @@ def main() -> int:
                 with open(args.validation_evidence_key, encoding="utf-8") as handle:
                     evidence_key = handle.read()
             expected_commit = ((bundle.get("controller_evidence") or {}).get("repository_state") or {}).get("result_commit", "")
-            validation_ok, validation_reason = verify_validation_attestation(validation, evidence_key, expected_commit)
+            validation_ok, validation_reason = verify_validation_attestation(validation, evidence_key, expected_commit, trusted, approval)
             if not validation_ok:
                 print(f"Validation verification failed: {validation_reason}", file=sys.stderr)
                 return 3
