@@ -993,6 +993,13 @@ export function verifyVerifierBindingManifestV1(
     if (!sameKeyMaterial(approvalPublicKey, normalizedTrustedApprovalPublicKey) || signer_key_id !== evidenceSignerKeyId(normalizedTrustedApprovalPublicKey)) {
       return { ok: false, reason: "untrusted_approval_signer" };
     }
+    // 21.12.2026 (eigener Fund, Rundumschlag -- identische Luecke wie in verifyBundleObject()
+    // oben, hier separat geprueft, weil diese Funktion approval_attestation unconditional prueft,
+    // nicht nur bei approval_attestation_required): Approval-Signer darf nicht derselbe Key wie
+    // der Bundle-Signer selbst sein.
+    if (sameKeyMaterial(approvalPublicKey, bundle.public_key)) {
+      return { ok: false, reason: "approval_signer_not_independent" };
+    }
     if (!verify(null, Buffer.from(JSON.stringify(approvalPayload)), approvalPublicKey, Buffer.from(approvalSignature, "base64"))) {
       return { ok: false, reason: "invalid_approval_signature" };
     }
@@ -2940,6 +2947,15 @@ export function verifyBundleObject(bundleIn: EvidenceBundle, trustedPublicKey?: 
     // 09.12.2026 (A-075/A-078-Nachtrag, externer Kritiker): DER-Byte-Vergleich statt PEM-Text/Hash-
     // Text-Vergleich, s. Kommentar bei sameKeyMaterial()/canonicalKeyBodyForHash() oben.
     if (!sameKeyMaterial(approvalPublicKey, normalizedTrustedApprovalPublicKey) || signer_key_id !== evidenceSignerKeyId(normalizedTrustedApprovalPublicKey)) return { ok: false, reason: "untrusted_approval_signer" };
+    // 21.12.2026 (eigener Fund, Rundumschlag ueber alle Principal-Paare -- gleiche Lueckenklasse
+    // wie reviewer_not_independent/validation_runner_not_independent oben: nichts verglich den
+    // Approval-Signer-Key gegen den Bundle-Signer-Key (public_key, der tatsaechliche Signer DIESES
+    // Bundles). trustedPublicKey/trustedApprovalPublicKey sind zwei vom Aufrufer unabhaengig
+    // uebergebene Dateien -- traegt der Operator (versehentlich oder boeswillig) denselben Key fuer
+    // beide ein, signiert derselbe Akteur sowohl das Bundle als auch dessen eigene Freigabe dafuer.
+    // Vergleich gegen public_key statt trustedPublicKey, damit die Pruefung auch im
+    // self-consistent-only-Pfad (kein trustedPublicKey uebergeben) greift.
+    if (sameKeyMaterial(approvalPublicKey, public_key)) return { ok: false, reason: "approval_signer_not_independent" };
     if (approvalPayload.bundle_sha256 !== sha256(JSON.stringify(bundleWithoutApproval))) return { ok: false, reason: "approval_bundle_hash_mismatch" };
     if (!verify(null, Buffer.from(JSON.stringify(approvalPayload)), approvalPublicKey, Buffer.from(approvalSignature, "base64"))) return { ok: false, reason: "invalid_approval_signature" };
   }

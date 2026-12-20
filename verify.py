@@ -1339,6 +1339,16 @@ def verify(bundle: dict[str, Any], trusted_key: str | None = None, approval_key:
             or attestation.get("signer_key_id") != key_id(normalize_pem(approval_key))
         ):
             return False, "untrusted_approval_signer"
+        # 21.12.2026 (eigener Fund, Rundumschlag ueber alle Principal-Paare, Parity zu verify.ts):
+        # gleiche Lueckenklasse wie reviewer_not_independent/validation_runner_not_independent --
+        # nichts verglich den Approval-Signer-Key gegen den Bundle-Signer-Key (embedded, der
+        # tatsaechliche Signer DIESES Bundles). trusted_key/approval_key sind zwei vom Aufrufer
+        # unabhaengig uebergebene Dateien -- traegt der Operator denselben Key fuer beide ein,
+        # signiert derselbe Akteur sowohl das Bundle als auch dessen eigene Freigabe dafuer.
+        # Vergleich gegen embedded statt trusted_key, damit die Pruefung auch im
+        # self-consistent-only-Pfad (kein trusted_key uebergeben) greift.
+        if same_key_material(attestation_public_key, embedded):
+            return False, "approval_signer_not_independent"
         approval_payload = {key: value for key, value in attestation.items() if key not in ("signature", "public_key", "signer_key_id")}
         if not openssl_verify(approval_key, compact(approval_payload), str(attestation.get("signature", ""))):
             return False, "invalid_approval_signature"
@@ -1964,6 +1974,12 @@ def verify_verifier_binding_manifest_v1(manifest: dict[str, Any], bundle: dict[s
         # Hash-Text-Vergleich, s. Kommentar bei same_key_material()/_canonical_key_body_for_hash() oben.
         if not isinstance(attestation_public_key, str) or not same_key_material(attestation_public_key, normalized_approval_key) or attestation.get("signer_key_id") != key_id(normalized_approval_key):
             return False, "untrusted_approval_signer"
+        # 21.12.2026 (eigener Fund, Rundumschlag -- identische Luecke wie in verify() oben, hier
+        # separat geprueft, weil diese Funktion approval_attestation unconditional prueft, nicht
+        # nur bei approval_attestation_required): Approval-Signer darf nicht derselbe Key wie der
+        # Bundle-Signer selbst sein.
+        if same_key_material(attestation_public_key, bundle.get("public_key")):
+            return False, "approval_signer_not_independent"
         approval_payload = {key: value for key, value in attestation.items() if key not in ("signature", "public_key", "signer_key_id")}
         if not openssl_verify(approval_key, compact(approval_payload), str(attestation.get("signature", ""))):
             return False, "invalid_approval_signature"
