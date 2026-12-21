@@ -69,16 +69,22 @@ const canonical = (value) => Array.isArray(value) ? `[${value.map(canonical).joi
     ? `{${Object.keys(value).sort().map((k) => `${JSON.stringify(k)}:${canonical(value[k])}`).join(",")}}`
     : JSON.stringify(value);
 
-function pythonValidation(attestation, trustedKey, expectedCommit) {
+// 20.12.2026 (externer Kritiker, fuenfter Nachtrag): bundleAnchorPublicKey/approvalAnchorPublicKey
+// ergaenzt (Parity zu pythonReviewer() unten). Default null/null haelt bestehende Aufrufe, die den
+// neuen Unabhaengigkeits-Check gar nicht testen wollen, unveraendert lauffaehig.
+function pythonValidation(attestation, trustedKey, expectedCommit, bundleAnchorPublicKey = null, approvalAnchorPublicKey = null) {
   const dir = mkdtempSync(join(tmpdir(), "val-attestation-"));
   const inputPath = join(dir, "input.json");
-  writeFileSync(inputPath, JSON.stringify({ attestation, trusted_key: trustedKey, expected_commit: expectedCommit }), "utf8");
+  writeFileSync(inputPath, JSON.stringify({
+    attestation, trusted_key: trustedKey, expected_commit: expectedCommit,
+    bundle_anchor_public_key: bundleAnchorPublicKey, approval_anchor_public_key: approvalAnchorPublicKey,
+  }), "utf8");
   const script = [
     "import importlib.util,json,sys",
     "s=importlib.util.spec_from_file_location('verify_py',sys.argv[1])",
     "m=importlib.util.module_from_spec(s);s.loader.exec_module(m)",
     "d=json.load(open(sys.argv[2],encoding='utf-8'))",
-    "ok,reason=m.verify_validation_attestation(d['attestation'],d['trusted_key'],d['expected_commit'])",
+    "ok,reason=m.verify_validation_attestation(d['attestation'],d['trusted_key'],d['expected_commit'],d['bundle_anchor_public_key'],d['approval_anchor_public_key'])",
     "print(json.dumps({'ok':ok,'reason':reason}))",
   ].join(";");
   const result = spawnSync(process.env.PYTHON ?? "python", ["-c", script, `${verifierDir}/verify.py`, inputPath], { encoding: "utf8" });
@@ -165,6 +171,51 @@ test("validation attestation: ein nicht gepinnter Schluessel wird in TS UND Pyth
 
   assert.equal(verifyValidationAttestation(attestation, otherPem, "commit-a").reason, "untrusted_evidence_runner");
   assert.equal(pythonValidation(attestation, otherPem, "commit-a").reason, "untrusted_evidence_runner");
+});
+
+// 20.12.2026 (externer Kritiker, fuenfter Nachtrag -- echter Fund, c1): verifyValidationAttestation()
+// verglich den Validation-Signer-Key bisher gegen GAR KEINEN anderen Anchor -- nur
+// verifyReviewerAttestation() prüfte Unabhaengigkeit. Ein Akteur, der Bundle UND Validation mit
+// demselben Schluessel signiert, lief unentdeckt durch, solange nur ein echt unabhaengiger
+// Reviewer approvte. ACCEPTANCE-a078-fifth-nachtrag.json c1.
+test("validation attestation: Validation-Signer == Bundle-Anchor wird in TS UND Python abgelehnt (validation_runner_not_independent)", () => {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const pem = publicKey.export({ type: "spki", format: "pem" }).toString();
+  const environment = { image_digest: `node@sha256:${"a".repeat(64)}`, network: "none" };
+  const payload = {
+    schema_version: "validation-attestation@1.0", producer: "independent_evidence_runner", repository_commit: "commit-a",
+    environment, environment_sha256: sha256(canonical(environment)), started_at: "2026-08-27T00:00:00Z", completed_at: "2026-08-27T00:01:00Z",
+    duration_ms: 60000, exit_code: 0, passed: true, stdout_sha256: "b".repeat(64), stderr_sha256: "c".repeat(64), report_sha256: "d".repeat(64),
+  };
+  const attestation = {
+    ...payload, signer_key_id: `ed25519:${sha256(pem)}`, public_key: pem,
+    signature: sign(null, Buffer.from(canonical(payload)), privateKey).toString("base64"),
+  };
+
+  // bundleAnchorPublicKey === pem: der Validation-Signer ist derselbe wie der Bundle-eigene Anchor.
+  assert.equal(verifyValidationAttestation(attestation, pem, "commit-a", pem).reason, "validation_runner_not_independent");
+  assert.equal(pythonValidation(attestation, pem, "commit-a", pem).reason, "validation_runner_not_independent");
+});
+
+// 20.12.2026 (externer Kritiker, fuenfter Nachtrag -- echter Fund, c2): dieselbe Luecke fuer den
+// Approval-Anchor -- der Freigebende haette sich sonst ebenso selbst als Validation-Runner
+// eintragen koennen. ACCEPTANCE-a078-fifth-nachtrag.json c2.
+test("validation attestation: Validation-Signer == Approval-Anchor wird in TS UND Python abgelehnt (validation_runner_not_independent)", () => {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const pem = publicKey.export({ type: "spki", format: "pem" }).toString();
+  const environment = { image_digest: `node@sha256:${"a".repeat(64)}`, network: "none" };
+  const payload = {
+    schema_version: "validation-attestation@1.0", producer: "independent_evidence_runner", repository_commit: "commit-a",
+    environment, environment_sha256: sha256(canonical(environment)), started_at: "2026-08-27T00:00:00Z", completed_at: "2026-08-27T00:01:00Z",
+    duration_ms: 60000, exit_code: 0, passed: true, stdout_sha256: "b".repeat(64), stderr_sha256: "c".repeat(64), report_sha256: "d".repeat(64),
+  };
+  const attestation = {
+    ...payload, signer_key_id: `ed25519:${sha256(pem)}`, public_key: pem,
+    signature: sign(null, Buffer.from(canonical(payload)), privateKey).toString("base64"),
+  };
+
+  assert.equal(verifyValidationAttestation(attestation, pem, "commit-a", undefined, pem).reason, "validation_runner_not_independent");
+  assert.equal(pythonValidation(attestation, pem, "commit-a", null, pem).reason, "validation_runner_not_independent");
 });
 
 test("reviewer attestation: TS und Python akzeptieren denselben echten Nachweis (ANDERER Validation-Key) und lehnen denselben Scope-Mismatch ab", () => {
@@ -329,6 +380,75 @@ test("reviewer attestation: reviewed_at ohne striktes ISO8601-Z-Format wird in T
   );
   assert.equal(
     pythonReviewer(attestation, pem, "bundle", "validation", validationPem, "2026-08-27T00:01:00Z").reason,
+    "review_timestamp_implausible",
+  );
+});
+
+// 20.12.2026 (externer Kritiker, fuenfter Nachtrag -- echter Fund, c5): die ISO8601-Regex pruefte
+// bisher nur die ZIFFERNFORM, nie den Wertebereich -- "2026-99-99T99:99:99Z" bestand die Regex und
+// lieferte einen Sortierschluessel GROESSER als jedes reale completed_at, womit die
+// Implausibilitaets-Pruefung fuer jeden kalendarisch unmoeglichen Wert trivial erfuellt war (statt
+// abzulehnen). ACCEPTANCE-a078-fifth-nachtrag.json c5.
+test("reviewer attestation: reviewed_at mit kalendarisch ungueltigen Ziffern (Monat/Tag/Stunde/Minute 99) wird in TS UND Python abgelehnt (review_timestamp_implausible)", () => {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const pem = publicKey.export({ type: "spki", format: "pem" }).toString();
+  const { publicKey: validationPublicKeyObj } = generateKeyPairSync("ed25519");
+  const validationPem = validationPublicKeyObj.export({ type: "spki", format: "pem" }).toString();
+  const bundle = Buffer.from("bundle"); const validation = Buffer.from("validation");
+  const payload = {
+    schema_version: "reviewer-attestation@1.0", reviewer_id: "reviewer-server-1", decision: "approved",
+    reviewed_at: "2026-99-99T99:99:99Z", bundle_sha256: sha256(bundle), validation_attestation_sha256: sha256(validation),
+  };
+  const attestation = {
+    ...payload, reviewer_key_id: `ed25519:${sha256(pem)}`, public_key: pem,
+    signature: sign(null, Buffer.from(canonical(payload)), privateKey).toString("base64"),
+  };
+  const completedAt = "2026-08-27T00:01:00Z"; // real, plausibles Datum.
+
+  assert.equal(
+    verifyReviewerAttestation(attestation, pem, bundle, validation, validationPem, completedAt).reason,
+    "review_timestamp_implausible",
+  );
+  assert.equal(
+    pythonReviewer(attestation, pem, "bundle", "validation", validationPem, completedAt).reason,
+    "review_timestamp_implausible",
+  );
+});
+
+// 20.12.2026 (externer Kritiker, fuenfter Nachtrag, c6 -- Gegenprobe zu c5): ein echter Schalttag
+// (29.02. in einem Schaltjahr) darf von der neuen Bereichspruefung NICHT faelschlich abgelehnt
+// werden -- sonst waere die Haertung aus c5 selbst eine neue Regression. ACCEPTANCE c6.
+test("reviewer attestation: reviewed_at an einem echten Schalttag (29.02. Schaltjahr) bleibt in TS UND Python gueltig", () => {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const pem = publicKey.export({ type: "spki", format: "pem" }).toString();
+  const { publicKey: validationPublicKeyObj } = generateKeyPairSync("ed25519");
+  const validationPem = validationPublicKeyObj.export({ type: "spki", format: "pem" }).toString();
+  const bundle = Buffer.from("bundle"); const validation = Buffer.from("validation");
+  const payload = {
+    schema_version: "reviewer-attestation@1.0", reviewer_id: "reviewer-server-1", decision: "approved",
+    reviewed_at: "2024-02-29T00:01:00Z", bundle_sha256: sha256(bundle), validation_attestation_sha256: sha256(validation),
+  };
+  const attestation = {
+    ...payload, reviewer_key_id: `ed25519:${sha256(pem)}`, public_key: pem,
+    signature: sign(null, Buffer.from(canonical(payload)), privateKey).toString("base64"),
+  };
+  const completedAt = "2024-02-29T00:00:00Z"; // 2024 ist ein Schaltjahr -- 29.02. existiert wirklich.
+
+  assert.deepEqual(verifyReviewerAttestation(attestation, pem, bundle, validation, validationPem, completedAt), { ok: true });
+  assert.deepEqual(pythonReviewer(attestation, pem, "bundle", "validation", validationPem, completedAt), { ok: true, reason: null });
+
+  // Gegenprobe: 29.02. in einem NICHT-Schaltjahr existiert nicht und muss weiterhin ablehnen.
+  const nonLeapPayload = { ...payload, reviewed_at: "2026-02-29T00:01:00Z" };
+  const nonLeapAttestation = {
+    ...nonLeapPayload, reviewer_key_id: `ed25519:${sha256(pem)}`, public_key: pem,
+    signature: sign(null, Buffer.from(canonical(nonLeapPayload)), privateKey).toString("base64"),
+  };
+  assert.equal(
+    verifyReviewerAttestation(nonLeapAttestation, pem, bundle, validation, validationPem, "2026-02-28T00:00:00Z").reason,
+    "review_timestamp_implausible",
+  );
+  assert.equal(
+    pythonReviewer(nonLeapAttestation, pem, "bundle", "validation", validationPem, "2026-02-28T00:00:00Z").reason,
     "review_timestamp_implausible",
   );
 });
@@ -712,4 +832,54 @@ test("E2E (echter Kindprozess, TS UND Python): main() lehnt Reviewer == Bundle-A
   assert.equal(python.status, 4, `Python exit code, stderr=${python.stderr}`);
   assert.match(python.stderr, /Reviewer verification failed: reviewer_not_independent/);
   assert.doesNotMatch(python.stdout, /Claim-Ladder=L3/);
+});
+
+// 20.12.2026 (externer Kritiker, fuenfter Nachtrag -- echter Fund, c4): identischer E2E-Beweis wie
+// bei den Reviewer-Kollisionstests oben, aber fuer die neue Luecke -- hier signiert der
+// Bundle-Anchor selbst auch die Validation-Attestation (ueber die echten CLI-Argumente, kein
+// direkter Funktionsaufruf). ACCEPTANCE-a078-fifth-nachtrag.json c4.
+test("E2E (echter Kindprozess, TS UND Python): main() lehnt Validation-Runner == Bundle-Anchor ueber die echten CLI-Argumente ab (exit 3, validation_runner_not_independent), kein 'Claim-Ladder'", () => {
+  const dir = mkdtempSync(join(tmpdir(), "e2e-validation-bundle-anchor-collision-"));
+  const bundleSigner = generateKeyPairSync("ed25519", { privateKeyEncoding: { format: "pem", type: "pkcs8" }, publicKeyEncoding: { format: "pem", type: "spki" } });
+
+  const events = [ev("memory_write:", { entry_id: "e1", actual_agent_id: "a1", provenance_agent_id: "a1", actual_source_hash: "h1", provenance_source_hash: "h1" })];
+  const bundlePayload = {
+    bundle_id: "e2e-validation-bundle-anchor-collision-bundle", capability: "memory.provenance.attached@1.0", run_id: "run-1",
+    claim_ladder: "L0", executed_at: "2026-08-27T00:00:00Z", trace_events: events, trace_hash_chain: buildHashChain(events),
+    outcome: "verified",
+  };
+  const bundleSignature = sign(null, Buffer.from(JSON.stringify(bundlePayload)), bundleSigner.privateKey).toString("base64");
+  const bundle = { ...bundlePayload, public_key: bundleSigner.publicKey, signature: bundleSignature };
+
+  // DER BUNDLE-SIGNER (trustedKeyPath, argv[3]) signiert hier auch die Validation-Attestation --
+  // fiktive Selbst-Validierung des Bundle-Erzeugers.
+  const environment = { image_digest: `node@sha256:${"a".repeat(64)}`, network: "none" };
+  const validationPayload = {
+    schema_version: "validation-attestation@1.0", producer: "independent_evidence_runner", repository_commit: "",
+    environment, environment_sha256: sha256(canonical(environment)), started_at: "2026-08-27T00:00:00Z", completed_at: "2026-08-27T00:01:00Z",
+    duration_ms: 60000, exit_code: 0, passed: true, stdout_sha256: "b".repeat(64), stderr_sha256: "c".repeat(64), report_sha256: "d".repeat(64),
+  };
+  const validation = {
+    ...validationPayload, signer_key_id: `ed25519:${sha256(bundleSigner.publicKey)}`, public_key: bundleSigner.publicKey,
+    signature: sign(null, Buffer.from(canonical(validationPayload)), bundleSigner.privateKey).toString("base64"),
+  };
+
+  const bundlePath = join(dir, "bundle.json"); writeFileSync(bundlePath, JSON.stringify(bundle), "utf8");
+  const trustedKeyPath = join(dir, "trusted-key.pem"); writeFileSync(trustedKeyPath, bundleSigner.publicKey, "utf8");
+  const validationPath = join(dir, "validation.json"); writeFileSync(validationPath, JSON.stringify(validation), "utf8");
+
+  const node = spawnSync("node", [
+    "dist/verify.js", bundlePath, trustedKeyPath, trustedKeyPath, validationPath, trustedKeyPath,
+  ], { cwd: verifierDir, encoding: "utf8" });
+  assert.equal(node.status, 3, `TS exit code, stderr=${node.stderr}`);
+  assert.match(node.stderr, /Validation verification failed: validation_runner_not_independent/);
+  assert.doesNotMatch(node.stdout, /Claim-Ladder=L/);
+
+  const python = spawnSync(process.env.PYTHON ?? "python", [
+    "verify.py", bundlePath, trustedKeyPath, trustedKeyPath,
+    "--validation-attestation", validationPath, "--validation-evidence-key", trustedKeyPath,
+  ], { cwd: verifierDir, encoding: "utf8" });
+  assert.equal(python.status, 3, `Python exit code, stderr=${python.stderr}`);
+  assert.match(python.stderr, /Validation verification failed: validation_runner_not_independent/);
+  assert.doesNotMatch(python.stdout, /Claim-Ladder=L/);
 });
