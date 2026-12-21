@@ -60,12 +60,28 @@ export function canonicalEvidenceJson(value: unknown): string {
 
 function sha256(value: string | Buffer): string { return createHash("sha256").update(value).digest("hex"); }
 
-export function verifyValidationAttestation(attestation: ValidationAttestationV1, trustedPublicKey: string, expectedCommit: string): { ok: boolean; reason?: string } {
+// 20.12.2026 (externer Kritiker, fuenfter Nachtrag -- echter Fund): bundleAnchorPublicKey/
+// approvalAnchorPublicKey ergaenzt. Bisher verglich NUR verifyReviewerAttestation() den
+// jeweiligen Signer-Key gegen die Bundle-/Approval-Anchors -- der Validation-Runner-Key selbst
+// war nie gegen diese Anchors geprueft. Ein Akteur C, der Bundle UND Freigabe signiert, konnte
+// denselben Schluessel unentdeckt auch als "unabhaengigen" independent_evidence_runner einsetzen:
+// B (ein echt unabhaengiger Reviewer) prueft nur, dass SEIN Key von Bundle/Approval/Validation
+// abweicht -- nicht, dass die Validation selbst unabhaengig von C war. Claim-Ladder=L3 wurde
+// trotzdem gedruckt. Gleiches optionales Verhalten wie beim Reviewer-Gate: ein fehlender Anchor
+// wird nicht automatisch bestanden, sondern schlicht nicht verglichen.
+export function verifyValidationAttestation(
+  attestation: ValidationAttestationV1, trustedPublicKey: string, expectedCommit: string,
+  bundleAnchorPublicKey?: string, approvalAnchorPublicKey?: string,
+): { ok: boolean; reason?: string } {
   const { signature, public_key, signer_key_id, ...payload } = attestation;
   // 09.12.2026 (A-075/A-078-Nachtrag, externer Kritiker): DER-Byte-Vergleich statt PEM-Text/Hash-
   // Text-Vergleich, s. Kommentar bei sameKeyMaterial()/canonicalKeyBodyForHash() unten.
   if (!sameKeyMaterial(public_key, trustedPublicKey) || signer_key_id !== evidenceSignerKeyId(trustedPublicKey)) return { ok: false, reason: "untrusted_evidence_runner" };
   if (attestation.schema_version !== "validation-attestation@1.0" || attestation.repository_commit !== expectedCommit) return { ok: false, reason: "validation_scope_mismatch" };
+  if ((bundleAnchorPublicKey !== undefined && sameKeyMaterial(public_key, bundleAnchorPublicKey))
+    || (approvalAnchorPublicKey !== undefined && sameKeyMaterial(public_key, approvalAnchorPublicKey))) {
+    return { ok: false, reason: "validation_runner_not_independent" };
+  }
   if (attestation.environment_sha256 !== sha256(canonical(attestation.environment))) return { ok: false, reason: "environment_hash_mismatch" };
   if (![attestation.stdout_sha256, attestation.stderr_sha256, attestation.report_sha256].every(h => /^[a-f0-9]{64}$/.test(h))) return { ok: false, reason: "invalid_report_hash" };
   if (!verify(null, Buffer.from(canonical(payload)), public_key, Buffer.from(signature, "base64"))) return { ok: false, reason: "invalid_validation_signature" };
@@ -73,12 +89,83 @@ export function verifyValidationAttestation(attestation: ValidationAttestationV1
   return { ok: true };
 }
 
-export function verifyReviewerAttestation(attestation: ReviewerAttestationV1, trustedPublicKey: string, bundleBytes: Buffer, validationBytes: Buffer): { ok: boolean; reason?: string } {
+// 17.12.2026 (externer Kritiker, dritter Nachtrag -- echter Fund): schema_version war hier bisher
+// ungeprueft (anders als in verifyValidationAttestation() direkt darueber), und nichts verglich den
+// Reviewer-Key gegen den Validation-Signer-Key -- derselbe Schluessel konnte Lauf UND Review
+// signieren, Claim-Ladder=L3 wurde trotzdem gedruckt. validationPublicKey ist der bereits gegen
+// seinen eigenen Trust-Anchor verifizierte public_key aus verifyValidationAttestation() (vom Caller
+// durchgereicht, s. main() unten) -- Vergleich auf das tatsaechlich signierte Material, nicht auf die
+// CLI-Argumentpfade, sonst waere die Pruefung durch zwei identische Key-Dateien mit unterschiedlichem
+// Pfadnamen umgehbar.
+//
+// 19.12.2026 (externer Kritiker, vierter Nachtrag -- echter Fund): "Still keys, not a principal" --
+// der obige Vergleich deckte nur den Validation-Signer ab. Ein Reviewer-Key, der mit dem
+// Bundle-/Evidence-Anchor (bundleAnchorPublicKey, main()s trustedPublicKey) oder dem
+// Approval-Anchor (approvalAnchorPublicKey) identisch ist, lief unentdeckt als "unabhaengig"
+// durch -- derselbe Akteur haette Bundle signieren/freigeben UND review-approven koennen.
+// Beide sind optional (nicht jedes Bundle hat eine Freigabe/einen separaten Anchor), ein
+// fehlender Anchor wird NICHT als automatischer Pass gewertet, sondern schlicht nicht verglichen.
+//
+// Zusaetzlich: reviewed_at war bisher komplett ungeprueft (ein Datum vor completed_at der
+// Validation ist unmoeglich und deutet auf kaputte Automatisierung/Clock-Skew hin, nicht auf
+// Faelschung -- bundle_sha256/validation_attestation_sha256 verhindern Replay auf ein anderes
+// Bundle bereits). parseStrictIso8601UtcSortKey() nutzt bewusst KEIN Date.parse()/Date-Objekt
+// (siehe Kommentar bei CLAIM_REVIEWED_AT_ISO8601 unten -- Date.parse ist fuer Grenzfaelle
+// implementierungsdefiniert und im Python-Verifier nicht bit-identisch nachbaubar); stattdessen
+// ein fester 23-stelliger Ziffern-Sortierschluessel aus den Regex-Gruppen, in TS und Python
+// identisch konstruierbar.
+const ISO8601_UTC_COMPONENTS = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(?:\.(\d+))?Z$/;
+// 20.12.2026 (externer Kritiker, fuenfter Nachtrag -- echter Fund): die Regex oben pruefte nur die
+// ZIFFERNFORM (zwei Ziffern je Feld), nie den WERTEBEREICH -- "2026-99-99T99:99:99Z" bestand die
+// Regex und lieferte einen Sortierschluessel, der groesser als jedes reale completed_at ist, womit
+// die reviewed_at>=completed_at-Plausibilitaetspruefung fuer jeden kalendarisch unmoeglichen Wert
+// trivial erfuellt war. isValidIso8601UtcComponents() validiert zusaetzlich Monat (01-12), Tag
+// (abhaengig von Monat/Schaltjahr), Stunde (00-23) und Minute (00-59); Sekunde bleibt bis 60
+// zugelassen (Schaltsekunde, wie zuvor unbeschraenkt). Bewusst kein Date.parse()/Date-Objekt (s.
+// Kommentar bei CLAIM_REVIEWED_AT_ISO8601 unten) -- reine Ganzzahl-Arithmetik, in Python
+// bit-identisch nachbaubar.
+function isLeapYear(year: number): boolean {
+  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+}
+function daysInMonth(year: number, month: number): number {
+  const days = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  return month === 2 && isLeapYear(year) ? 29 : days[month - 1];
+}
+function isValidIso8601UtcComponents(year: number, month: number, day: number, hour: number, minute: number, second: number): boolean {
+  if (month < 1 || month > 12) return false;
+  if (day < 1 || day > daysInMonth(year, month)) return false;
+  if (hour > 23) return false;
+  if (minute > 59) return false;
+  if (second > 60) return false;
+  return true;
+}
+function parseStrictIso8601UtcSortKey(value: string): string | null {
+  // Bindestriche/Doppelpunkte sind an fixen Positionen, also vor dem Regex-Match entfernbar --
+  // vereinfacht die Gruppen auf reine Ziffernbloecke statt sie beim Zusammenbauen wieder rauszufiltern.
+  const m = ISO8601_UTC_COMPONENTS.exec(value.replace(/[-:]/g, ""));
+  if (!m) return null;
+  const [, y, mo, d, h, mi, s, frac] = m;
+  if (!isValidIso8601UtcComponents(Number(y), Number(mo), Number(d), Number(h), Number(mi), Number(s))) return null;
+  return `${y}${mo}${d}${h}${mi}${s}${(frac ?? "").padEnd(9, "0").slice(0, 9)}`;
+}
+export function verifyReviewerAttestation(
+  attestation: ReviewerAttestationV1, trustedPublicKey: string, bundleBytes: Buffer, validationBytes: Buffer,
+  validationPublicKey: string, validationCompletedAt: string,
+  bundleAnchorPublicKey?: string, approvalAnchorPublicKey?: string,
+): { ok: boolean; reason?: string } {
   const { signature, public_key, reviewer_key_id, ...payload } = attestation;
   // 09.12.2026 (A-075/A-078-Nachtrag, externer Kritiker): DER-Byte-Vergleich statt PEM-Text/Hash-
   // Text-Vergleich, s. Kommentar bei sameKeyMaterial()/canonicalKeyBodyForHash() unten.
   if (!sameKeyMaterial(public_key, trustedPublicKey) || reviewer_key_id !== evidenceSignerKeyId(trustedPublicKey)) return { ok: false, reason: "untrusted_reviewer" };
-  if (attestation.bundle_sha256 !== sha256(bundleBytes) || attestation.validation_attestation_sha256 !== sha256(validationBytes)) return { ok: false, reason: "review_scope_mismatch" };
+  if (attestation.schema_version !== "reviewer-attestation@1.0" || attestation.bundle_sha256 !== sha256(bundleBytes) || attestation.validation_attestation_sha256 !== sha256(validationBytes)) return { ok: false, reason: "review_scope_mismatch" };
+  if (sameKeyMaterial(public_key, validationPublicKey)
+    || (bundleAnchorPublicKey !== undefined && sameKeyMaterial(public_key, bundleAnchorPublicKey))
+    || (approvalAnchorPublicKey !== undefined && sameKeyMaterial(public_key, approvalAnchorPublicKey))) {
+    return { ok: false, reason: "reviewer_not_independent" };
+  }
+  const reviewedAtKey = parseStrictIso8601UtcSortKey(attestation.reviewed_at);
+  const completedAtKey = parseStrictIso8601UtcSortKey(validationCompletedAt);
+  if (reviewedAtKey === null || completedAtKey === null || reviewedAtKey < completedAtKey) return { ok: false, reason: "review_timestamp_implausible" };
   if (!verify(null, Buffer.from(canonical(payload)), public_key, Buffer.from(signature, "base64"))) return { ok: false, reason: "invalid_reviewer_signature" };
   if (attestation.decision !== "approved") return { ok: false, reason: "review_rejected" };
   return { ok: true };
@@ -905,6 +992,13 @@ export function verifyVerifierBindingManifestV1(
     // Text-Vergleich, s. Kommentar bei sameKeyMaterial()/canonicalKeyBodyForHash() unten.
     if (!sameKeyMaterial(approvalPublicKey, normalizedTrustedApprovalPublicKey) || signer_key_id !== evidenceSignerKeyId(normalizedTrustedApprovalPublicKey)) {
       return { ok: false, reason: "untrusted_approval_signer" };
+    }
+    // 21.12.2026 (eigener Fund, Rundumschlag -- identische Luecke wie in verifyBundleObject()
+    // oben, hier separat geprueft, weil diese Funktion approval_attestation unconditional prueft,
+    // nicht nur bei approval_attestation_required): Approval-Signer darf nicht derselbe Key wie
+    // der Bundle-Signer selbst sein.
+    if (sameKeyMaterial(approvalPublicKey, bundle.public_key)) {
+      return { ok: false, reason: "approval_signer_not_independent" };
     }
     if (!verify(null, Buffer.from(JSON.stringify(approvalPayload)), approvalPublicKey, Buffer.from(approvalSignature, "base64"))) {
       return { ok: false, reason: "invalid_approval_signature" };
@@ -2508,7 +2602,9 @@ function canonicalKeyBodyForHash(pem: string): string {
   return `-----BEGIN PUBLIC KEY-----\n${canonicalBody}\n-----END PUBLIC KEY-----\n`;
 }
 
-function evidenceSignerKeyId(publicKey: string): string {
+// export: Testbarkeit der Hash-Identitaet selbst, unabhaengig vom getrennten, bereits in PR #54
+// (fix/a043-refuse-gate-pem-normalize) behandelten sameKeyMaterial()-Vergleich im Trust-Gate.
+export function evidenceSignerKeyId(publicKey: string): string {
   return `ed25519:${createHash("sha256").update(canonicalKeyBodyForHash(publicKey)).digest("hex")}`;
 }
 
@@ -2540,13 +2636,30 @@ function normalizePem(pem: string): string {
 // denselben Schluessel dekodieren -- ein so umkodierter, aber DER-byte-identischer Trust-Anchor-Key
 // wurde von jedem reinen Textvergleich (public_key !== trustedPublicKey bzw.
 // normalizePem(a) !== normalizePem(b)) faelschlich als untrusted_* abgelehnt. pemKeyBody()/
-// sameKeyMaterial() dekodieren stattdessen zu Bytes und vergleichen DIE.
+// sameKeyMaterial() dekodieren stattdessen zu Bytes und vergleichen DIE (isStrictBase64() oben,
+// bereits definiert bei canonicalKeyBodyForHash()).
+
+// 05.12.2026 (A-052-Nachtrag, externer Kritiker -- echter Fund, Parity zu alex-core's verify.ts):
+// normalizePem() haelt das PEM-Label (BEGIN/END-Zeile) als Teil des Vergleichswerts. Derselbe
+// Base64-Koerper (identische DER-Bytes), nur unter einem anderen Label neu verpackt, matchte deshalb
+// NICHT. pemKeyBody() extrahiert deshalb nur noch den Base64-Koerper, unabhaengig vom Label.
 function pemKeyBody(pem: string): string {
   const match = /^-----BEGIN [A-Z0-9 ]+-----([\s\S]*?)-----END [A-Z0-9 ]+-----/.exec(pem.trim());
   const body = match ? match[1] : pem;
   return body.replace(/\s+/g, "");
 }
 
+// 06.12.2026 (A-052/A-043-Nachtrag, externer Kritiker -- echter Fund, Parity zu alex-core's
+// verify.ts): pemKeyBody() allein vergleicht noch den Base64-TEXT, nicht die dekodierten DER-Bytes.
+// Die letzten 1-2 Base64-Zeichen vor dem Padding tragen ungenutzte Bits, die laut Spec 0 sein
+// muessen, von Decodern aber ignoriert werden -- zwei Base64-Strings koennen sich allein in diesen
+// Bits unterscheiden und trotzdem denselben Schluessel dekodieren.
+//
+// Bewusst NICHT per crypto.createPublicKey(pem).export(...): OpenSSLs PEM-Dekodierung waehlt den
+// Parser nach dem Label, nicht nach dem tatsaechlichen DER-Inhalt -- ein Label-Bypass waere sonst
+// durch einen Parse-Fehler (sameKeyMaterial faellt in den catch-Zweig, false) UNENTDECKT
+// zurueckgekehrt, nur eine Ebene tiefer. Stattdessen wird der Base64-Koerper (label-unabhaengig, wie
+// pemKeyBody() ihn liefert) direkt zu Bytes dekodiert und byteweise verglichen.
 function sameKeyMaterial(pemA: string, pemB: string): boolean {
   try {
     const bodyA = pemKeyBody(pemA);
@@ -2820,8 +2933,21 @@ export function verifyBundleObject(bundleIn: EvidenceBundle, trustedPublicKey?: 
     const gateCheck = verifyEpistemicGateBinding(bundle, trustedPublicKey!);
     if (!gateCheck.ok) return { ok: false, reason: `epistemic_gate_${gateCheck.reason ?? "invalid"}` };
   }
-  if (bundle.approval_attestation_required) {
-    if (!approval_attestation) return { ok: false, reason: "missing_approval_attestation" };
+  // 21.12.2026 (eigener Fund, Anschlussfrage des externen Kritikers an a8f451e): vorher gated
+  // "if (bundle.approval_attestation_required)" die GESAMTE Pruefung -- bei required:false/fehlend
+  // lief ein trotzdem angehaengtes approval_attestation (z.B. selbst-signiert vom Bundle-Key, exakt
+  // der approval_signer_not_independent-Fall oben) durch keine einzige Pruefung, weil approval_
+  // attestation ohnehin ausserhalb des signierten Payloads liegt (payload-Destrukturierung oben).
+  // verifyVerifierBindingManifestV1() weiter unten prueft ein vorhandenes approval_attestation
+  // bereits UNCONDITIONAL (Kommentar dort) -- diese Asymmetrie liess denselben Bundle-Inhalt am
+  // Bundle-Pfad als VERIFIED/hochstufig durchgehen und am Manifest-Pfad ablehnen. Die Flag
+  // entscheidet jetzt nur noch, ob FEHLEN ein Fail ist; ist die Attestation vorhanden, wird sie
+  // immer geprueft, Flag-Wert egal -- Abwesenheit ist kein Faelschungsbeweis, aber eine vorhandene,
+  // ungueltige Attestation ist es.
+  if (bundle.approval_attestation_required && !approval_attestation) {
+    return { ok: false, reason: "missing_approval_attestation" };
+  }
+  if (approval_attestation) {
     if (!trustedApprovalPublicKey) return { ok: false, reason: "missing_approval_trust_anchor" };
     const { signature: approvalSignature, public_key: approvalPublicKey, signer_key_id, ...approvalPayload } = approval_attestation;
     const normalizedTrustedApprovalPublicKey = normalizePem(trustedApprovalPublicKey);
@@ -2834,6 +2960,15 @@ export function verifyBundleObject(bundleIn: EvidenceBundle, trustedPublicKey?: 
     // 09.12.2026 (A-075/A-078-Nachtrag, externer Kritiker): DER-Byte-Vergleich statt PEM-Text/Hash-
     // Text-Vergleich, s. Kommentar bei sameKeyMaterial()/canonicalKeyBodyForHash() oben.
     if (!sameKeyMaterial(approvalPublicKey, normalizedTrustedApprovalPublicKey) || signer_key_id !== evidenceSignerKeyId(normalizedTrustedApprovalPublicKey)) return { ok: false, reason: "untrusted_approval_signer" };
+    // 21.12.2026 (eigener Fund, Rundumschlag ueber alle Principal-Paare -- gleiche Lueckenklasse
+    // wie reviewer_not_independent/validation_runner_not_independent oben: nichts verglich den
+    // Approval-Signer-Key gegen den Bundle-Signer-Key (public_key, der tatsaechliche Signer DIESES
+    // Bundles). trustedPublicKey/trustedApprovalPublicKey sind zwei vom Aufrufer unabhaengig
+    // uebergebene Dateien -- traegt der Operator (versehentlich oder boeswillig) denselben Key fuer
+    // beide ein, signiert derselbe Akteur sowohl das Bundle als auch dessen eigene Freigabe dafuer.
+    // Vergleich gegen public_key statt trustedPublicKey, damit die Pruefung auch im
+    // self-consistent-only-Pfad (kein trustedPublicKey uebergeben) greift.
+    if (sameKeyMaterial(approvalPublicKey, public_key)) return { ok: false, reason: "approval_signer_not_independent" };
     if (approvalPayload.bundle_sha256 !== sha256(JSON.stringify(bundleWithoutApproval))) return { ok: false, reason: "approval_bundle_hash_mismatch" };
     if (!verify(null, Buffer.from(JSON.stringify(approvalPayload)), approvalPublicKey, Buffer.from(approvalSignature, "base64"))) return { ok: false, reason: "invalid_approval_signature" };
   }
@@ -4060,12 +4195,12 @@ async function main() {
     const validation = JSON.parse(validationBytes.toString("utf8")) as ValidationAttestationV1;
     const evidenceKey = argv[6] ? readFileSync(argv[6], "utf8") : "";
     const expectedCommit = bundle.controller_evidence?.repository_state?.result_commit ?? "";
-    const validationResult = verifyValidationAttestation(validation, evidenceKey, expectedCommit);
+    const validationResult = verifyValidationAttestation(validation, evidenceKey, expectedCommit, trustedPublicKey, trustedApprovalPublicKey);
     if (!validationResult.ok) { console.error(`Validation verification failed: ${validationResult.reason}`); process.exitCode = 3; return; }
     if (argv[7]) {
       const bundleBytes = readFileSync(bundlePath); const review = JSON.parse(readFileSync(argv[7], "utf8")) as ReviewerAttestationV1;
       const reviewerKey = argv[8] ? readFileSync(argv[8], "utf8") : "";
-      const reviewResult = verifyReviewerAttestation(review, reviewerKey, bundleBytes, validationBytes);
+      const reviewResult = verifyReviewerAttestation(review, reviewerKey, bundleBytes, validationBytes, validation.public_key, validation.completed_at, trustedPublicKey, trustedApprovalPublicKey);
       if (!reviewResult.ok) { console.error(`Reviewer verification failed: ${reviewResult.reason}`); process.exitCode = 4; return; }
       console.log("   independent validation + reviewer signature verified (Claim-Ladder=L3)");
       checks.independent_reviewer = "ok";

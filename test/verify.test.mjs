@@ -3,7 +3,17 @@ import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { createServer } from "node:http";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { canonicalEvidenceJson, evaluateProofPolicy, evaluateTrustRequirement, validateDevTaskEvidenceSpecV1, verifyBundleObject, verifyValidationAttestation, verifyReviewerAttestation, crossCheckObserverReceipt, verifyAgentPassportHistoryV1 } from "../dist/verify.js";
+import { canonicalEvidenceJson, evaluateProofPolicy, evaluateTrustRequirement, validateDevTaskEvidenceSpecV1, verifyBundleObject, verifyValidationAttestation, verifyReviewerAttestation, crossCheckObserverReceipt, verifyAgentPassportHistoryV1, evidenceSignerKeyId } from "../dist/verify.js";
+
+// re-exportiert denselben Base64-Koerper mit anderer Zeilenumbruch-Breite -- Schluessel-Identitaet
+// bleibt byte-identisch, nur die Textdarstellung aendert sich (Staford-Titus-Fall, PR #51/#56).
+function rewrapPemBody(pem, columns) {
+  const match = /^-----BEGIN ([A-Z0-9 ]+)-----([\s\S]*?)-----END \1-----/.exec(pem.trim());
+  const [, label, body] = match;
+  const compact = body.replace(/\s+/g, "");
+  const lines = compact.match(new RegExp(`.{1,${columns}}`, "g")) ?? [compact];
+  return `-----BEGIN ${label}-----\n${lines.join("\n")}\n-----END ${label}-----\n`;
+}
 
 // 06.09.2026: einzige bewusste strukturelle Abweichung von der privaten Kopie in
 // tools/verify-bundle/test/verify.test.mjs -- dort ist der Pfad "../../../spec/..." (drei Ebenen,
@@ -326,10 +336,48 @@ test("accepts independent validation only for the trusted runner and exact commi
   const payload = { schema_version: "validation-attestation@1.0", producer: "independent_evidence_runner", repository_commit: "commit-a",
     environment, environment_sha256: sha256(canonical(environment)), started_at: "2026-08-27T00:00:00Z", completed_at: "2026-08-27T00:01:00Z",
     duration_ms: 60000, exit_code: 0, passed: true, stdout_sha256: "b".repeat(64), stderr_sha256: "c".repeat(64), report_sha256: "d".repeat(64) };
-  const attestation = { ...payload, signer_key_id: `ed25519:${sha256(pem)}`, public_key: pem,
+  const attestation = { ...payload, signer_key_id: evidenceSignerKeyId(pem), public_key: pem,
     signature: sign(null, Buffer.from(canonical(payload)), privateKey).toString("base64") };
   assert.deepEqual(verifyValidationAttestation(attestation, pem, "commit-a"), { ok: true });
   assert.equal(verifyValidationAttestation(attestation, pem, "commit-b").reason, "validation_scope_mismatch");
+});
+
+// 14.12.2026 (externer Kritiker, Nachtrag zu A-078/PR #56): evidenceSignerKeyId()/key_id() selbst
+// wurden in PR #56 label-unabhaengig gemacht, aber verifyValidationAttestation() verglich
+// weiterhin den ROHEN PEM-Text byte-exakt und hashte ihn roh statt ueber evidenceSignerKeyId() --
+// ein sonst identischer Schluessel, nur anders zeilenumbrochen oder re-labelt re-exportiert, fiel
+// hier weiterhin auf "untrusted_evidence_runner" durch, obwohl crossCheckTrustAnchor() denselben
+// Schluessel laengst als identisch erkannt haette. Jetzt auf dieselbe normalizePem()/
+// evidenceSignerKeyId()-Kanonisierung gezogen wie an allen anderen Vergleichsstellen in dieser
+// Datei (Zeile 884, 2668ff, 2750f, 3336).
+test("verifyValidationAttestation() erkennt denselben Schluessel trotz anderer Zeilenumbruch-Breite (48 statt 64 Spalten)", () => {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const pem = publicKey.export({ type: "spki", format: "pem" }).toString();
+  const rewrapped = rewrapPemBody(pem, 48);
+  assert.notEqual(rewrapped, pem);
+  const environment = { image_digest: `node@sha256:${"a".repeat(64)}`, network: "none" };
+  const payload = { schema_version: "validation-attestation@1.0", producer: "independent_evidence_runner", repository_commit: "commit-a",
+    environment, environment_sha256: sha256(canonical(environment)), started_at: "2026-08-27T00:00:00Z", completed_at: "2026-08-27T00:01:00Z",
+    duration_ms: 60000, exit_code: 0, passed: true, stdout_sha256: "b".repeat(64), stderr_sha256: "c".repeat(64), report_sha256: "d".repeat(64) };
+  // signer sendet den anders umgebrochenen Schluessel mitsamt dazu passender signer_key_id
+  const attestation = { ...payload, signer_key_id: evidenceSignerKeyId(rewrapped), public_key: rewrapped,
+    signature: sign(null, Buffer.from(canonical(payload)), privateKey).toString("base64") };
+  // trustedPublicKey liegt lokal in der urspruenglichen (64-spaltigen) Form vor
+  assert.deepEqual(verifyValidationAttestation(attestation, pem, "commit-a"), { ok: true });
+});
+
+test("verifyValidationAttestation() lehnt einen ANDEREN Schluessel weiterhin ab (kein False-Positive durch die Normalisierung)", () => {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const { publicKey: otherPublicKey } = generateKeyPairSync("ed25519");
+  const pem = publicKey.export({ type: "spki", format: "pem" }).toString();
+  const otherPem = otherPublicKey.export({ type: "spki", format: "pem" }).toString();
+  const environment = { image_digest: `node@sha256:${"a".repeat(64)}`, network: "none" };
+  const payload = { schema_version: "validation-attestation@1.0", producer: "independent_evidence_runner", repository_commit: "commit-a",
+    environment, environment_sha256: sha256(canonical(environment)), started_at: "2026-08-27T00:00:00Z", completed_at: "2026-08-27T00:01:00Z",
+    duration_ms: 60000, exit_code: 0, passed: true, stdout_sha256: "b".repeat(64), stderr_sha256: "c".repeat(64), report_sha256: "d".repeat(64) };
+  const attestation = { ...payload, signer_key_id: evidenceSignerKeyId(otherPem), public_key: otherPem,
+    signature: sign(null, Buffer.from(canonical(payload)), privateKey).toString("base64") };
+  assert.equal(verifyValidationAttestation(attestation, pem, "commit-a").reason, "untrusted_evidence_runner");
 });
 
 test("reviewer signature binds the exact bundle and validation bytes", () => {
@@ -338,10 +386,36 @@ test("reviewer signature binds the exact bundle and validation bytes", () => {
   const bundle = Buffer.from("bundle"); const validation = Buffer.from("validation");
   const payload = { schema_version: "reviewer-attestation@1.0", reviewer_id: "reviewer-server-1", decision: "approved",
     reviewed_at: "2026-08-27T00:02:00Z", bundle_sha256: sha256(bundle), validation_attestation_sha256: sha256(validation) };
-  const attestation = { ...payload, reviewer_key_id: `ed25519:${sha256(pem)}`, public_key: pem,
+  const attestation = { ...payload, reviewer_key_id: evidenceSignerKeyId(pem), public_key: pem,
     signature: sign(null, Buffer.from(canonical(payload)), privateKey).toString("base64") };
-  assert.deepEqual(verifyReviewerAttestation(attestation, pem, bundle, validation), { ok: true });
-  assert.equal(verifyReviewerAttestation(attestation, pem, Buffer.from("changed"), validation).reason, "review_scope_mismatch");
+  assert.deepEqual(verifyReviewerAttestation(attestation, pem, bundle, validation, undefined, "2026-08-27T00:01:00Z"), { ok: true });
+  assert.equal(verifyReviewerAttestation(attestation, pem, Buffer.from("changed"), validation, undefined, "2026-08-27T00:01:00Z").reason, "review_scope_mismatch");
+});
+
+test("verifyReviewerAttestation() erkennt denselben Schluessel trotz anderer Zeilenumbruch-Breite (48 statt 64 Spalten)", () => {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const pem = publicKey.export({ type: "spki", format: "pem" }).toString();
+  const rewrapped = rewrapPemBody(pem, 48);
+  assert.notEqual(rewrapped, pem);
+  const bundle = Buffer.from("bundle"); const validation = Buffer.from("validation");
+  const payload = { schema_version: "reviewer-attestation@1.0", reviewer_id: "reviewer-server-1", decision: "approved",
+    reviewed_at: "2026-08-27T00:02:00Z", bundle_sha256: sha256(bundle), validation_attestation_sha256: sha256(validation) };
+  const attestation = { ...payload, reviewer_key_id: evidenceSignerKeyId(rewrapped), public_key: rewrapped,
+    signature: sign(null, Buffer.from(canonical(payload)), privateKey).toString("base64") };
+  assert.deepEqual(verifyReviewerAttestation(attestation, pem, bundle, validation, undefined, "2026-08-27T00:01:00Z"), { ok: true });
+});
+
+test("verifyReviewerAttestation() lehnt einen ANDEREN Schluessel weiterhin ab (kein False-Positive durch die Normalisierung)", () => {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const { publicKey: otherPublicKey } = generateKeyPairSync("ed25519");
+  const pem = publicKey.export({ type: "spki", format: "pem" }).toString();
+  const otherPem = otherPublicKey.export({ type: "spki", format: "pem" }).toString();
+  const bundle = Buffer.from("bundle"); const validation = Buffer.from("validation");
+  const payload = { schema_version: "reviewer-attestation@1.0", reviewer_id: "reviewer-server-1", decision: "approved",
+    reviewed_at: "2026-08-27T00:02:00Z", bundle_sha256: sha256(bundle), validation_attestation_sha256: sha256(validation) };
+  const attestation = { ...payload, reviewer_key_id: evidenceSignerKeyId(otherPem), public_key: otherPem,
+    signature: sign(null, Buffer.from(canonical(payload)), privateKey).toString("base64") };
+  assert.equal(verifyReviewerAttestation(attestation, pem, bundle, validation).reason, "untrusted_reviewer");
 });
 
 // Bauanleitung Evidence-Standard, Punkt 3 (06.09.2026): "Proof Policies" -- Mindestbeweislage vor
