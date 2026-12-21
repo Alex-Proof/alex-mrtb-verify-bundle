@@ -2933,8 +2933,21 @@ export function verifyBundleObject(bundleIn: EvidenceBundle, trustedPublicKey?: 
     const gateCheck = verifyEpistemicGateBinding(bundle, trustedPublicKey!);
     if (!gateCheck.ok) return { ok: false, reason: `epistemic_gate_${gateCheck.reason ?? "invalid"}` };
   }
-  if (bundle.approval_attestation_required) {
-    if (!approval_attestation) return { ok: false, reason: "missing_approval_attestation" };
+  // 21.12.2026 (eigener Fund, Anschlussfrage des externen Kritikers an a8f451e): vorher gated
+  // "if (bundle.approval_attestation_required)" die GESAMTE Pruefung -- bei required:false/fehlend
+  // lief ein trotzdem angehaengtes approval_attestation (z.B. selbst-signiert vom Bundle-Key, exakt
+  // der approval_signer_not_independent-Fall oben) durch keine einzige Pruefung, weil approval_
+  // attestation ohnehin ausserhalb des signierten Payloads liegt (payload-Destrukturierung oben).
+  // verifyVerifierBindingManifestV1() weiter unten prueft ein vorhandenes approval_attestation
+  // bereits UNCONDITIONAL (Kommentar dort) -- diese Asymmetrie liess denselben Bundle-Inhalt am
+  // Bundle-Pfad als VERIFIED/hochstufig durchgehen und am Manifest-Pfad ablehnen. Die Flag
+  // entscheidet jetzt nur noch, ob FEHLEN ein Fail ist; ist die Attestation vorhanden, wird sie
+  // immer geprueft, Flag-Wert egal -- Abwesenheit ist kein Faelschungsbeweis, aber eine vorhandene,
+  // ungueltige Attestation ist es.
+  if (bundle.approval_attestation_required && !approval_attestation) {
+    return { ok: false, reason: "missing_approval_attestation" };
+  }
+  if (approval_attestation) {
     if (!trustedApprovalPublicKey) return { ok: false, reason: "missing_approval_trust_anchor" };
     const { signature: approvalSignature, public_key: approvalPublicKey, signer_key_id, ...approvalPayload } = approval_attestation;
     const normalizedTrustedApprovalPublicKey = normalizePem(trustedApprovalPublicKey);

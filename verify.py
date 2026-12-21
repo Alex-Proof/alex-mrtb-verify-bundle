@@ -1268,6 +1268,69 @@ def verify(bundle: dict[str, Any], trusted_key: str | None = None, approval_key:
                           and c.get("attempt_number") == controller_evidence.get("attempt_number")), None)
         if not contract or sha256_bytes(compact(snapshot)) != contract.get("contract_hash"):
             return False, "contract_snapshot_hash_mismatch"
+    attestation = bundle.get("approval_attestation")
+    # 21.12.2026 (eigener Fund, Anschlussfrage des externen Kritikers an a8f451e, Parity zu
+    # verify.ts): vorher gated "if _js_truthy(approval_attestation_required)" die GESAMTE Pruefung
+    # -- bei required:false/fehlend lief ein trotzdem angehaengtes approval_attestation (z.B.
+    # selbst-signiert vom Bundle-Key, exakt der approval_signer_not_independent-Fall unten) durch
+    # keine einzige Pruefung. verify_verifier_binding_manifest_v1() prueft ein vorhandenes
+    # approval_attestation bereits UNCONDITIONAL -- diese Asymmetrie liess denselben Bundle-Inhalt
+    # am Bundle-Pfad als verified durchgehen und am Manifest-Pfad ablehnen. Die Flag entscheidet
+    # jetzt nur noch, ob FEHLEN ein Fail ist; ist die Attestation vorhanden, wird sie immer
+    # geprueft, Flag-Wert egal.
+    # 21.12.2026 (zweiter, eigener Fund beim Testen des obigen Fixes): dieser Block muss VOR dem
+    # is_v2-Fruehausstieg unten stehen, nicht danach wie zuvor. Ein is_v2-Bundle mit nicht-
+    # "verified" abgeleitetem outcome (z.B. "failed") gab vorher sofort "non_verified_outcome:..."
+    # zurueck, BEVOR die approval_attestation-Pruefung je erreicht wurde -- eine selbst-signierte
+    # oder manipulierte Attestation auf einem is_v2-Bundle mit outcome:"failed" lief dadurch an
+    # verify() in Python komplett vorbei, waehrend verifyBundleObject() in TS die Attestation schon
+    # VOR der V2-Ableitung prueft (siehe dortige Reihenfolge). Reine Python-interne
+    # Reihenfolge-Divergenz, keine TS-Aenderung noetig.
+    if _js_truthy(bundle.get("approval_attestation_required")) and not isinstance(attestation, dict):
+        # 08.11.2026 (Differenz-Fuzzer-Fund im Mono-Repo, Mirror-Nachtrag): Reihenfolge identisch
+        # zu verifyBundleObject() in verify.ts -- fehlende Attestation wird dort IMMER zuerst
+        # gemeldet, unabhaengig davon, ob ein Trust-Anchor uebergeben wurde. Die vorherige
+        # Reihenfolge hier (Trust-Anchor zuerst) lieferte bei fehlendem approval_key einen anderen
+        # Ablehnungsgrund als TS fuer denselben Fall -- eine echte Divergenz.
+        return False, "missing_approval_attestation"
+    if isinstance(attestation, dict):
+        if not approval_key:
+            return False, "missing_approval_trust_anchor"
+        # 12.12.2026 (A-078-Nachtrag 2, Parity zu verifyBundleObject() in verify.ts): DER-Byte-
+        # Vergleich statt PEM-Text, s. Kommentar bei embedded_matches_trusted oben.
+        attestation_public_key = attestation.get("public_key")
+        # 09.12.2026 (A-075/A-078-Nachtrag, externer Kritiker): DER-Byte-Vergleich statt PEM-Text/
+        # Hash-Text-Vergleich, s. Kommentar bei same_key_material()/_canonical_key_body_for_hash() oben.
+        # 16.12.2026 (A-078-Rebase-Konfliktaufloesung, Fund): HEAD-Seite referenzierte hier ein in
+        # diesem Funktions-Scope nicht definiertes normalized_approval_key (nur in einer anderen
+        # Funktion weiter unten vorhanden) -- waere ein NameError zur Laufzeit gewesen. Nimmt
+        # stattdessen approval_key direkt (same_key_material normalisiert intern ohnehin selbst).
+        if (
+            not isinstance(attestation_public_key, str)
+            or not same_key_material(attestation_public_key, approval_key)
+            or attestation.get("signer_key_id") != key_id(normalize_pem(approval_key))
+        ):
+            return False, "untrusted_approval_signer"
+        # 21.12.2026 (eigener Fund, Rundumschlag ueber alle Principal-Paare, Parity zu verify.ts):
+        # gleiche Lueckenklasse wie reviewer_not_independent/validation_runner_not_independent --
+        # nichts verglich den Approval-Signer-Key gegen den Bundle-Signer-Key (embedded, der
+        # tatsaechliche Signer DIESES Bundles). trusted_key/approval_key sind zwei vom Aufrufer
+        # unabhaengig uebergebene Dateien -- traegt der Operator denselben Key fuer beide ein,
+        # signiert derselbe Akteur sowohl das Bundle als auch dessen eigene Freigabe dafuer.
+        # Vergleich gegen embedded statt trusted_key, damit die Pruefung auch im
+        # self-consistent-only-Pfad (kein trusted_key uebergeben) greift.
+        if same_key_material(attestation_public_key, embedded):
+            return False, "approval_signer_not_independent"
+        approval_payload = {key: value for key, value in attestation.items() if key not in ("signature", "public_key", "signer_key_id")}
+        if not openssl_verify(approval_key, compact(approval_payload), str(attestation.get("signature", ""))):
+            return False, "invalid_approval_signature"
+        # 06.09.2026 (identischer Fix wie verify.ts/evidenceBundle.server.ts): observer_receipt wird
+        # in der Produktions-Pipeline immer erst NACH attachApprovalAttestation() angehaengt --
+        # bundle_sha256 wurde ohne dieses Feld berechnet und muss hier ebenso ausgeschlossen werden.
+        # 26.09.2026: epistemic_gate haengt noch spaeter an (nach observer_receipt), gleicher Grund.
+        without_approval = {key: value for key, value in bundle.items() if key not in ("approval_attestation", "observer_receipt", "epistemic_gate")}
+        if attestation.get("bundle_sha256") != sha256_bytes(compact(without_approval)):
+            return False, "approval_scope_mismatch"
     # 06.11.2026 (Issue #9): die devtask-v2-Ableitung (derive(), controller_evidence-abhaengig) darf
     # nur fuer isDevTaskV2Schema()-Bundles laufen -- fuer Nicht-V2-Bundles (memory.*/V1) liefert
     # derive() sonst faelschlich "inconclusive" (kein controller_evidence vorhanden), was ein
@@ -1313,52 +1376,6 @@ def verify(bundle: dict[str, Any], trusted_key: str | None = None, approval_key:
             derived_outcome = derive_outcome_from_trace(capability, events)
             if bundle.get("outcome") != derived_outcome:
                 return False, f"trace_outcome_mismatch:declared={bundle.get('outcome')}:derived={derived_outcome}"
-    attestation = bundle.get("approval_attestation")
-    if _js_truthy(bundle.get("approval_attestation_required")):
-        # 08.11.2026 (Differenz-Fuzzer-Fund im Mono-Repo, Mirror-Nachtrag): Reihenfolge identisch
-        # zu verifyBundleObject() in verify.ts -- fehlende Attestation wird dort IMMER zuerst
-        # gemeldet, unabhaengig davon, ob ein Trust-Anchor uebergeben wurde. Die vorherige
-        # Reihenfolge hier (Trust-Anchor zuerst) lieferte bei fehlendem approval_key einen anderen
-        # Ablehnungsgrund als TS fuer denselben Fall -- eine echte Divergenz.
-        if not isinstance(attestation, dict):
-            return False, "missing_approval_attestation"
-        if not approval_key:
-            return False, "missing_approval_trust_anchor"
-        # 12.12.2026 (A-078-Nachtrag 2, Parity zu verifyBundleObject() in verify.ts): DER-Byte-
-        # Vergleich statt PEM-Text, s. Kommentar bei embedded_matches_trusted oben.
-        attestation_public_key = attestation.get("public_key")
-        # 09.12.2026 (A-075/A-078-Nachtrag, externer Kritiker): DER-Byte-Vergleich statt PEM-Text/
-        # Hash-Text-Vergleich, s. Kommentar bei same_key_material()/_canonical_key_body_for_hash() oben.
-        # 16.12.2026 (A-078-Rebase-Konfliktaufloesung, Fund): HEAD-Seite referenzierte hier ein in
-        # diesem Funktions-Scope nicht definiertes normalized_approval_key (nur in einer anderen
-        # Funktion weiter unten vorhanden) -- waere ein NameError zur Laufzeit gewesen. Nimmt
-        # stattdessen approval_key direkt (same_key_material normalisiert intern ohnehin selbst).
-        if (
-            not isinstance(attestation_public_key, str)
-            or not same_key_material(attestation_public_key, approval_key)
-            or attestation.get("signer_key_id") != key_id(normalize_pem(approval_key))
-        ):
-            return False, "untrusted_approval_signer"
-        # 21.12.2026 (eigener Fund, Rundumschlag ueber alle Principal-Paare, Parity zu verify.ts):
-        # gleiche Lueckenklasse wie reviewer_not_independent/validation_runner_not_independent --
-        # nichts verglich den Approval-Signer-Key gegen den Bundle-Signer-Key (embedded, der
-        # tatsaechliche Signer DIESES Bundles). trusted_key/approval_key sind zwei vom Aufrufer
-        # unabhaengig uebergebene Dateien -- traegt der Operator denselben Key fuer beide ein,
-        # signiert derselbe Akteur sowohl das Bundle als auch dessen eigene Freigabe dafuer.
-        # Vergleich gegen embedded statt trusted_key, damit die Pruefung auch im
-        # self-consistent-only-Pfad (kein trusted_key uebergeben) greift.
-        if same_key_material(attestation_public_key, embedded):
-            return False, "approval_signer_not_independent"
-        approval_payload = {key: value for key, value in attestation.items() if key not in ("signature", "public_key", "signer_key_id")}
-        if not openssl_verify(approval_key, compact(approval_payload), str(attestation.get("signature", ""))):
-            return False, "invalid_approval_signature"
-        # 06.09.2026 (identischer Fix wie verify.ts/evidenceBundle.server.ts): observer_receipt wird
-        # in der Produktions-Pipeline immer erst NACH attachApprovalAttestation() angehaengt --
-        # bundle_sha256 wurde ohne dieses Feld berechnet und muss hier ebenso ausgeschlossen werden.
-        # 26.09.2026: epistemic_gate haengt noch spaeter an (nach observer_receipt), gleicher Grund.
-        without_approval = {key: value for key, value in bundle.items() if key not in ("approval_attestation", "observer_receipt", "epistemic_gate")}
-        if attestation.get("bundle_sha256") != sha256_bytes(compact(without_approval)):
-            return False, "approval_scope_mismatch"
     # Offline-verifiable observer signature (Nov 2026, Parity zu verifyBundleObject() in
     # verify.ts): additiv zur bestehenden fail-closed Live-Pruefung (die dieser Offline-Verifier
     # gar nicht ausfuehrt) -- fehlende Signatur bleibt Altverhalten, eine VORHANDENE aber falsche/

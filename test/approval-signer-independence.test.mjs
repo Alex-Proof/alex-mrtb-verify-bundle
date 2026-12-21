@@ -157,7 +157,13 @@ test("verifyVerifierBindingManifestV1: Approval-Signer == Bundle-Signer wird in 
   const bundle = attachApproval(bundleWithoutApproval, privateKey, pem);
   const manifest = buildVerifierBindingManifestV1(bundle);
 
-  assert.deepEqual(verifyVerifierBindingManifestV1(manifest, bundle, pem, pem), { ok: false, reason: "approval_signer_not_independent" });
+  // 21.12.2026 (Anschlussfrage des externen Kritikers an a8f451e): manifestSourceBundle() hat
+  // approval_attestation_required=false, dennoch ein angehaengtes approval_attestation --
+  // verifyBundleObject() prueft eine vorhandene Attestation seitdem IMMER, unabhaengig von der
+  // Flag. Der Fehler wird dadurch bereits im verifyBundleObject()-Vorlauf von
+  // verifyVerifierBindingManifestV1() gefangen (source_bundle_-Praefix), bevor die separate,
+  // weiter unten liegende Manifest-eigene Pruefung ueberhaupt erreicht wird.
+  assert.deepEqual(verifyVerifierBindingManifestV1(manifest, bundle, pem, pem), { ok: false, reason: "source_bundle_approval_signer_not_independent" });
 });
 
 test("Python verify_verifier_binding_manifest_v1(): Approval-Signer == Bundle-Signer wird abgelehnt (Parity zu TS)", () => {
@@ -176,5 +182,5 @@ test("Python verify_verifier_binding_manifest_v1(): Approval-Signer == Bundle-Si
     "ok,reason=m.verify_verifier_binding_manifest_v1(d['manifest'],d['bundle'],d['trustedKey'],d.get('approvalKey'))",
     "print(json.dumps({'ok':ok,'reason':reason}))",
   ].join(";");
-  assert.deepEqual(JSON.parse(pythonExec(script, inputPath)), { ok: false, reason: "approval_signer_not_independent" });
+  assert.deepEqual(JSON.parse(pythonExec(script, inputPath)), { ok: false, reason: "source_bundle_approval_signer_not_independent" });
 });
