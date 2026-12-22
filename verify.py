@@ -1328,6 +1328,12 @@ def verify(bundle: dict[str, Any], trusted_key: str | None = None, approval_key:
             return False, "approval_timestamp_implausible"
         if not openssl_verify(approval_key, compact(approval_payload), str(attestation.get("signature", ""))):
             return False, "invalid_approval_signature"
+        # 22.12.2026 (externer Kritiker, Anschlussfrage zum A-078-Strang -- echter Fund, Parity zu
+        # verify.ts, s. dortiger Kommentar): decision != "approved" lehnt ab, fehlendes Feld bleibt
+        # "approved" (Rueckwaertskompatibilitaet zu independence/demo-pr-38.json).
+        approval_decision = approval_payload.get("decision")
+        if approval_decision is not None and approval_decision != "approved":
+            return False, "approval_rejected"
         # 06.09.2026 (identischer Fix wie verify.ts/evidenceBundle.server.ts): observer_receipt wird
         # in der Produktions-Pipeline immer erst NACH attachApprovalAttestation() angehaengt --
         # bundle_sha256 wurde ohne dieses Feld berechnet und muss hier ebenso ausgeschlossen werden.
@@ -2028,6 +2034,11 @@ def verify_verifier_binding_manifest_v1(manifest: dict[str, Any], bundle: dict[s
             return False, "approval_timestamp_implausible"
         if not openssl_verify(approval_key, compact(approval_payload), str(attestation.get("signature", ""))):
             return False, "invalid_approval_signature"
+        # 22.12.2026 (externer Kritiker, Anschlussfrage zum A-078-Strang -- identischer Fix wie im
+        # verify()-Pfad oben, s. dortiger Kommentar): decision != "approved" lehnt ab.
+        approval_decision = approval_payload.get("decision")
+        if approval_decision is not None and approval_decision != "approved":
+            return False, "approval_rejected"
 
     timestamp = bundle.get("rfc3161_timestamp")
     if timestamp:

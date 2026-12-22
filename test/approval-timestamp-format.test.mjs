@@ -50,10 +50,11 @@ function selfTestBundle(privateKey, publicKey, executedAt) {
   return { ...payload, signature, public_key: publicKey };
 }
 
-function attachApproval(bundleWithoutApproval, approverPrivateKey, approverPublicKey, approvedAt) {
+function attachApproval(bundleWithoutApproval, approverPrivateKey, approverPublicKey, approvedAt, decision) {
   const approvalPayload = {
     schema_version: "approval-attestation@1.0", actor_id: "tester", approved_at: approvedAt,
     bundle_sha256: sha256(JSON.stringify(bundleWithoutApproval)),
+    ...(decision !== undefined ? { decision } : {}),
   };
   const approvalSignature = sign(null, Buffer.from(JSON.stringify(approvalPayload)), approverPrivateKey).toString("base64");
   return {
@@ -62,12 +63,12 @@ function attachApproval(bundleWithoutApproval, approverPrivateKey, approverPubli
   };
 }
 
-function buildBundle(approvedAt, executedAt = "2026-12-21T00:00:00.000Z") {
+function buildBundle(approvedAt, executedAt = "2026-12-21T00:00:00.000Z", decision = undefined) {
   const signer = generateKeyPairSync("ed25519");
   const signerPem = signer.publicKey.export({ type: "spki", format: "pem" }).toString();
   const approver = generateKeyPairSync("ed25519");
   const approverPem = approver.publicKey.export({ type: "spki", format: "pem" }).toString();
-  const bundle = attachApproval(selfTestBundle(signer.privateKey, signerPem, executedAt), approver.privateKey, approverPem, approvedAt);
+  const bundle = attachApproval(selfTestBundle(signer.privateKey, signerPem, executedAt), approver.privateKey, approverPem, approvedAt, decision);
   return { bundle, signerPem, approverPem };
 }
 
@@ -91,6 +92,36 @@ test("verifyBundleObject + Python verify(): kalendervalides approved_at VOR exec
 
 test("verifyBundleObject + Python verify(): Alt-Format (Leerzeichen statt T, kein Z) bleibt gueltig -- Parity zu independence/demo-pr-38.json", () => {
   const { bundle, signerPem, approverPem } = buildBundle("2026-12-20 23:59:30", "2026-12-21T00:00:00.000Z");
+  assert.deepEqual(verifyBundleObject(bundle, signerPem, approverPem), { ok: true });
+  assert.deepEqual(pythonVerify(bundle, signerPem, approverPem), { ok: true, reason: "verified" });
+});
+
+// 22.12.2026 (externer Kritiker, Anschlussfrage zum A-078-Strang -- echter Fund): decision war
+// komplett ungeprueft, obwohl attachApprovalAttestation() im Kern-Monorepo explizit "denied"/
+// "expired" tragen kann (buildNonSuccessEvidenceBundle()). Ein signiertes, aber ABGELEHNTES
+// approval_attestation lief bisher wie ein zustimmendes durch.
+
+test("verifyBundleObject + Python verify(): decision='denied' wird abgelehnt, obwohl Signatur/Hash gueltig sind", () => {
+  const { bundle, signerPem, approverPem } = buildBundle("2026-12-21T00:00:30Z", "2026-12-21T00:00:00.000Z", "denied");
+  assert.deepEqual(verifyBundleObject(bundle, signerPem, approverPem), { ok: false, reason: "approval_rejected" });
+  assert.deepEqual(pythonVerify(bundle, signerPem, approverPem), { ok: false, reason: "approval_rejected" });
+});
+
+test("verifyBundleObject + Python verify(): decision='expired' wird abgelehnt", () => {
+  const { bundle, signerPem, approverPem } = buildBundle("2026-12-21T00:00:30Z", "2026-12-21T00:00:00.000Z", "expired");
+  assert.deepEqual(verifyBundleObject(bundle, signerPem, approverPem), { ok: false, reason: "approval_rejected" });
+  assert.deepEqual(pythonVerify(bundle, signerPem, approverPem), { ok: false, reason: "approval_rejected" });
+});
+
+test("verifyBundleObject + Python verify(): explizites decision='approved' bleibt gueltig (keine Regression)", () => {
+  const { bundle, signerPem, approverPem } = buildBundle("2026-12-21T00:00:30Z", "2026-12-21T00:00:00.000Z", "approved");
+  assert.deepEqual(verifyBundleObject(bundle, signerPem, approverPem), { ok: true });
+  assert.deepEqual(pythonVerify(bundle, signerPem, approverPem), { ok: true, reason: "verified" });
+});
+
+test("verifyBundleObject + Python verify(): fehlendes decision-Feld bleibt gueltig -- Rueckwaertskompatibilitaet zu independence/demo-pr-38.json (hat kein decision-Feld)", () => {
+  const { bundle, signerPem, approverPem } = buildBundle("2026-12-21T00:00:30Z", "2026-12-21T00:00:00.000Z", undefined);
+  assert.ok(!("decision" in bundle.approval_attestation), "Testfixture darf hier wirklich kein decision-Feld tragen");
   assert.deepEqual(verifyBundleObject(bundle, signerPem, approverPem), { ok: true });
   assert.deepEqual(pythonVerify(bundle, signerPem, approverPem), { ok: true, reason: "verified" });
 });

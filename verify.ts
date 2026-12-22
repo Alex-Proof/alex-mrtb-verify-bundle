@@ -373,6 +373,14 @@ export function verifyObserverReceiptSignatureOffline<T extends {
 
 export interface ApprovalAttestationV1 {
   schema_version: "approval-attestation@1.0"; actor_id: string; approved_at: string; bundle_sha256: string;
+  // 22.12.2026 (externer Kritiker, Anschlussfrage zum A-078-Strang -- echter Fund): optional, weil
+  // historische Pakete (z.B. independence/demo-pr-38.json, eingefroren 06.09.2026) das Feld noch
+  // nicht kennen. attachApprovalAttestation() im Kern-Monorepo (evidence/mrtb/evidenceBundle.server.ts)
+  // setzt es seit laengerem defaultmaessig auf "approved", kann aber explizit "denied"/"expired"
+  // tragen (governanceApproval/assistantActionApproval.server.ts, buildNonSuccessEvidenceBundle()).
+  // Fehlendes Feld wird als "approved" gelesen (Rueckwaertskompatibilitaet), ein VORHANDENES,
+  // nicht-approved Feld muss das Bundle ablehnen -- s. Kommentar bei der Pruefung unten.
+  decision?: "approved" | "denied" | "expired";
   signer_key_id: string; public_key: string; signature: string;
 }
 
@@ -1032,6 +1040,17 @@ export function verifyVerifierBindingManifestV1(
     }
     if (!verify(null, Buffer.from(JSON.stringify(approvalPayload)), approvalPublicKey, Buffer.from(approvalSignature, "base64"))) {
       return { ok: false, reason: "invalid_approval_signature" };
+    }
+    // 22.12.2026 (externer Kritiker, Anschlussfrage zum A-078-Strang -- echter Fund): decision war
+    // komplett ungeprueft, obwohl attachApprovalAttestation() (Kern-Monorepo) explizit "denied"/
+    // "expired" tragen kann (governanceApproval/assistantActionApproval.server.ts,
+    // buildNonSuccessEvidenceBundle()). Ein signiertes, hash-gebundenes, aber ABGELEHNTES
+    // approval_attestation lief bisher wie ein zustimmendes durch -- identische Luecke wie bei
+    // reviewer_attestation vor deren laengst bestehendem "decision !== approved"-Check (Zeile
+    // 194 oben). Fehlendes Feld bleibt "approved" (Rueckwaertskompatibilitaet zu
+    // independence/demo-pr-38.json, das die alte, feldlose Form traegt).
+    if (approvalPayload.decision !== undefined && approvalPayload.decision !== "approved") {
+      return { ok: false, reason: "approval_rejected" };
     }
   }
 
@@ -3005,6 +3024,10 @@ export function verifyBundleObject(bundleIn: EvidenceBundle, trustedPublicKey?: 
     // Reihenfolge gegen bundle.executed_at.
     if (!isValidApprovedAtFormat(approvalPayload.approved_at)) return { ok: false, reason: "approval_timestamp_implausible" };
     if (!verify(null, Buffer.from(JSON.stringify(approvalPayload)), approvalPublicKey, Buffer.from(approvalSignature, "base64"))) return { ok: false, reason: "invalid_approval_signature" };
+    // 22.12.2026 (externer Kritiker, Anschlussfrage zum A-078-Strang -- identischer Fix wie im
+    // Manifest-Pfad oben, s. dortiger Kommentar): decision != "approved" lehnt ab, fehlendes Feld
+    // bleibt "approved" (Rueckwaertskompatibilitaet).
+    if (approvalPayload.decision !== undefined && approvalPayload.decision !== "approved") return { ok: false, reason: "approval_rejected" };
   }
 
   const rebuilt = buildHashChain(bundle.trace_events);
