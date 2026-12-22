@@ -1322,6 +1322,10 @@ def verify(bundle: dict[str, Any], trusted_key: str | None = None, approval_key:
         if same_key_material(attestation_public_key, embedded):
             return False, "approval_signer_not_independent"
         approval_payload = {key: value for key, value in attestation.items() if key not in ("signature", "public_key", "signer_key_id")}
+        # 22.12.2026 (externer Kritiker, Anschlussfrage zum A-078-Strang -- Parity zu verify.ts, s.
+        # Kommentar bei _is_valid_approved_at_format()): nur Format/Kalender, keine Reihenfolge.
+        if not _is_valid_approved_at_format(approval_payload.get("approved_at")):
+            return False, "approval_timestamp_implausible"
         if not openssl_verify(approval_key, compact(approval_payload), str(attestation.get("signature", ""))):
             return False, "invalid_approval_signature"
         # 06.09.2026 (identischer Fix wie verify.ts/evidenceBundle.server.ts): observer_receipt wird
@@ -1557,6 +1561,26 @@ def _iso8601_utc_sort_key(value: Any) -> str | None:
     if not _is_valid_iso8601_utc_components(int(y), int(mo), int(d), int(h), int(mi), int(s)):
         return None
     return f"{y}{mo}{d}{h}{mi}{s}{(frac or '').ljust(9, '0')[:9]}"
+
+
+# 22.12.2026 (externer Kritiker, Anschlussfrage zum A-078-Strang -- Parity zu isValidApprovedAtFormat()
+# in verify.ts, s. dortiger Kommentar): approved_at wird NICHT gegen bundle["executed_at"] in eine
+# Reihenfolge gezwungen -- attachApprovalAttestation() im Kern-Monorepo nimmt approved_at als externe
+# Freigabe-Entscheidung (Telegram-Klick, Geraete-Signatur) entgegen, die legitim vor der fertigen
+# Bundle-Huelle liegen kann. Nur Format + Kalenderwert werden geprueft; Leerzeichen statt "T" und
+# fehlendes "Z" sind erlaubt (RFC 3339 Abschnitt 5.6, plus independence/demo-pr-38.json nutzt genau
+# dieses Alt-Format, eingefroren 06.09.2026 vor dieser Haertung).
+_APPROVED_AT_COMPONENTS = re.compile(r"^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?Z?$")
+
+
+def _is_valid_approved_at_format(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    m = _APPROVED_AT_COMPONENTS.match(value)
+    if not m:
+        return False
+    y, mo, d, h, mi, s = m.groups()
+    return _is_valid_iso8601_utc_components(int(y), int(mo), int(d), int(h), int(mi), int(s))
 
 
 def verify_reviewer_attestation(
@@ -1998,6 +2022,10 @@ def verify_verifier_binding_manifest_v1(manifest: dict[str, Any], bundle: dict[s
         if same_key_material(attestation_public_key, bundle.get("public_key")):
             return False, "approval_signer_not_independent"
         approval_payload = {key: value for key, value in attestation.items() if key not in ("signature", "public_key", "signer_key_id")}
+        # 22.12.2026 (externer Kritiker, Anschlussfrage zum A-078-Strang -- Parity zu verify.ts/zum
+        # verify()-Pfad oben, s. Kommentar bei _is_valid_approved_at_format()): nur Format/Kalender.
+        if not _is_valid_approved_at_format(approval_payload.get("approved_at")):
+            return False, "approval_timestamp_implausible"
         if not openssl_verify(approval_key, compact(approval_payload), str(attestation.get("signature", ""))):
             return False, "invalid_approval_signature"
 

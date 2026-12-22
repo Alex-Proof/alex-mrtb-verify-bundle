@@ -148,6 +148,30 @@ function parseStrictIso8601UtcSortKey(value: string): string | null {
   if (!isValidIso8601UtcComponents(Number(y), Number(mo), Number(d), Number(h), Number(mi), Number(s))) return null;
   return `${y}${mo}${d}${h}${mi}${s}${(frac ?? "").padEnd(9, "0").slice(0, 9)}`;
 }
+// 22.12.2026 (externer Kritiker, Anschlussfrage zum A-078-Strang): approved_at war komplett
+// ungeprueft. ANDERS als reviewed_at wird approved_at bewusst NICHT gegen bundle.executed_at (oder
+// irgendein anderes Feld) in eine Reihenfolge gezwungen -- attachApprovalAttestation() (Kern-Monorepo,
+// evidence/mrtb/evidenceBundle.server.ts) nimmt approvedAt als externen Parameter entgegen, der eine
+// EXTERNE Freigabe-Entscheidung abbildet (Telegram-Klick, Geraete-Signatur, siehe docs/ASSUMPTIONS.md
+// Achse-3-Eintrag), nicht den Signierzeitpunkt der Bundle-Huelle selbst -- eine echte Freigabe kann
+// das fertige Bundle also legitim zeitlich VOR dessen executed_at auslösen. Ein erster Entwurf dieses
+// Fixes erzwang trotzdem approved_at >= executed_at; das haette ein echtes, oeffentlich gehostetes
+// Belegpaket (independence/demo-pr-38.json, siehe prove-pr-38.sh) faelschlich abgelehnt, dessen
+// approved_at real ca. 3,5 Minuten vor executed_at liegt -- kein Fund, sondern die erwartete Semantik.
+// Geprueft wird deshalb nur noch FORMAT + KALENDERWERT, keine Reihenfolge. Zusaetzlich (anders als
+// CLAIM_REVIEWED_AT_ISO8601) wird ein Leerzeichen statt "T" als Trenner akzeptiert und "Z" ist
+// optional: RFC 3339 Abschnitt 5.6 erlaubt das Leerzeichen explizit als Alternative zu "T", und
+// `demo-pr-38.json` (eingefroren am 06.09.2026, lange vor dieser Haertung) nutzt genau dieses
+// Alt-Format ohne "Z" -- die Spec selbst verbietet eine rueckwirkende Neudeutung alter Pakete
+// (spec/devtask.execution@1.0.md, Abschnitt "Aenderungsregel"). Eine fehlende Zeitzone wird als UTC
+// gelesen; das schwaecht nichts, weil kein Vergleichswert mehr von approved_at abhaengt.
+const APPROVED_AT_COMPONENTS = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?Z?$/;
+function isValidApprovedAtFormat(value: string): boolean {
+  const m = APPROVED_AT_COMPONENTS.exec(value);
+  if (!m) return false;
+  const [, y, mo, d, h, mi, s] = m;
+  return isValidIso8601UtcComponents(Number(y), Number(mo), Number(d), Number(h), Number(mi), Number(s));
+}
 export function verifyReviewerAttestation(
   attestation: ReviewerAttestationV1, trustedPublicKey: string, bundleBytes: Buffer, validationBytes: Buffer,
   validationPublicKey: string, validationCompletedAt: string,
@@ -999,6 +1023,12 @@ export function verifyVerifierBindingManifestV1(
     // der Bundle-Signer selbst sein.
     if (sameKeyMaterial(approvalPublicKey, bundle.public_key)) {
       return { ok: false, reason: "approval_signer_not_independent" };
+    }
+    // 22.12.2026 (externer Kritiker, Anschlussfrage zum A-078-Strang): approved_at war komplett
+    // ungeprueft. Format/Kalender-Begruendung s. Kommentar bei isValidApprovedAtFormat() oben --
+    // bewusst KEINE Reihenfolgenpruefung gegen bundle.executed_at (anders als reviewed_at).
+    if (!isValidApprovedAtFormat(approvalPayload.approved_at)) {
+      return { ok: false, reason: "approval_timestamp_implausible" };
     }
     if (!verify(null, Buffer.from(JSON.stringify(approvalPayload)), approvalPublicKey, Buffer.from(approvalSignature, "base64"))) {
       return { ok: false, reason: "invalid_approval_signature" };
@@ -2970,6 +3000,10 @@ export function verifyBundleObject(bundleIn: EvidenceBundle, trustedPublicKey?: 
     // self-consistent-only-Pfad (kein trustedPublicKey uebergeben) greift.
     if (sameKeyMaterial(approvalPublicKey, public_key)) return { ok: false, reason: "approval_signer_not_independent" };
     if (approvalPayload.bundle_sha256 !== sha256(JSON.stringify(bundleWithoutApproval))) return { ok: false, reason: "approval_bundle_hash_mismatch" };
+    // 22.12.2026 (externer Kritiker, Anschlussfrage zum A-078-Strang -- identischer Fix wie im
+    // Manifest-Pfad oben, s. Kommentar bei isValidApprovedAtFormat()): nur Format/Kalender, keine
+    // Reihenfolge gegen bundle.executed_at.
+    if (!isValidApprovedAtFormat(approvalPayload.approved_at)) return { ok: false, reason: "approval_timestamp_implausible" };
     if (!verify(null, Buffer.from(JSON.stringify(approvalPayload)), approvalPublicKey, Buffer.from(approvalSignature, "base64"))) return { ok: false, reason: "invalid_approval_signature" };
   }
 
