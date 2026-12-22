@@ -1020,6 +1020,15 @@ export function verifyVerifierBindingManifestV1(
     if (!trustedApprovalPublicKey) return { ok: false, reason: "missing_approval_trust_anchor" };
     const { signature: approvalSignature, public_key: approvalPublicKey, signer_key_id, ...approvalPayload } = bundle.approval_attestation;
     const normalizedTrustedApprovalPublicKey = normalizePem(trustedApprovalPublicKey);
+    // 22.12.2026 (eigener Fund, proaktiv nach der approved_at/decision-Runde: dieselbe Asymmetrie-
+    // Klasse systematisch gegen die beiden Schwester-Typen geprueft): schema_version war hier NIE
+    // geprueft -- verifyValidationAttestation() (oben) und verifyReviewerAttestation() pruefen ihn
+    // beide explizit gegen ihre jeweilige Konstante. Kein akuter Umgehungsvektor heute (der Verifier
+    // liest nur benannte Felder), aber dieselbe Versionsverwirrungs-Klasse, die beim Bundle selbst
+    // bereits einen Trust-Anchor-Bypass verursacht hat (s. Kommentar bei DEVTASK_V2_SCHEMA_VERSIONS).
+    if (approvalPayload.schema_version !== "approval-attestation@1.0") {
+      return { ok: false, reason: "approval_schema_mismatch" };
+    }
     // 09.12.2026 (A-075/A-078-Nachtrag, externer Kritiker): DER-Byte-Vergleich statt PEM-Text/Hash-
     // Text-Vergleich, s. Kommentar bei sameKeyMaterial()/canonicalKeyBodyForHash() unten.
     if (!sameKeyMaterial(approvalPublicKey, normalizedTrustedApprovalPublicKey) || signer_key_id !== evidenceSignerKeyId(normalizedTrustedApprovalPublicKey)) {
@@ -3006,6 +3015,9 @@ export function verifyBundleObject(bundleIn: EvidenceBundle, trustedPublicKey?: 
     // berechnet. Ohne den Ausschluss haette jedes COMPLETED, freigegebene UND vom Observer
     // bezeugte Bundle hier faelschlich "approval_bundle_hash_mismatch" geliefert.
     const { approval_attestation: _ignored, observer_receipt: _observerReceiptIgnored, epistemic_gate: _epistemicGateIgnored, ...bundleWithoutApproval } = bundle;
+    // 22.12.2026 (eigener Fund, Parity zum Manifest-Pfad oben, s. dortiger Kommentar): schema_version
+    // war hier NIE geprueft, anders als bei den beiden Schwester-Typen (Validation/Reviewer).
+    if (approvalPayload.schema_version !== "approval-attestation@1.0") return { ok: false, reason: "approval_schema_mismatch" };
     // 09.12.2026 (A-075/A-078-Nachtrag, externer Kritiker): DER-Byte-Vergleich statt PEM-Text/Hash-
     // Text-Vergleich, s. Kommentar bei sameKeyMaterial()/canonicalKeyBodyForHash() oben.
     if (!sameKeyMaterial(approvalPublicKey, normalizedTrustedApprovalPublicKey) || signer_key_id !== evidenceSignerKeyId(normalizedTrustedApprovalPublicKey)) return { ok: false, reason: "untrusted_approval_signer" };

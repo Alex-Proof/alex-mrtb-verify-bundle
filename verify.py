@@ -1296,6 +1296,10 @@ def verify(bundle: dict[str, Any], trusted_key: str | None = None, approval_key:
     if isinstance(attestation, dict):
         if not approval_key:
             return False, "missing_approval_trust_anchor"
+        # 22.12.2026 (eigener Fund, Parity zu verify.ts, s. dortiger Kommentar): schema_version war
+        # hier NIE geprueft, anders als bei validation_attestation/reviewer_attestation.
+        if attestation.get("schema_version") != "approval-attestation@1.0":
+            return False, "approval_schema_mismatch"
         # 12.12.2026 (A-078-Nachtrag 2, Parity zu verifyBundleObject() in verify.ts): DER-Byte-
         # Vergleich statt PEM-Text, s. Kommentar bei embedded_matches_trusted oben.
         attestation_public_key = attestation.get("public_key")
@@ -2016,6 +2020,9 @@ def verify_verifier_binding_manifest_v1(manifest: dict[str, Any], bundle: dict[s
         if not approval_key:
             return False, "missing_approval_trust_anchor"
         normalized_approval_key = normalize_pem(approval_key)
+        # 22.12.2026 (eigener Fund, Parity zum verify()-Pfad oben, s. dortiger Kommentar).
+        if attestation.get("schema_version") != "approval-attestation@1.0":
+            return False, "approval_schema_mismatch"
         attestation_public_key = attestation.get("public_key")
         # 09.12.2026 (A-075/A-078-Nachtrag, externer Kritiker): DER-Byte-Vergleich statt PEM-Text/
         # Hash-Text-Vergleich, s. Kommentar bei same_key_material()/_canonical_key_body_for_hash() oben.

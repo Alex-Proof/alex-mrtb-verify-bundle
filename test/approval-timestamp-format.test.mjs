@@ -50,9 +50,9 @@ function selfTestBundle(privateKey, publicKey, executedAt) {
   return { ...payload, signature, public_key: publicKey };
 }
 
-function attachApproval(bundleWithoutApproval, approverPrivateKey, approverPublicKey, approvedAt, decision) {
+function attachApproval(bundleWithoutApproval, approverPrivateKey, approverPublicKey, approvedAt, decision, schemaVersion = "approval-attestation@1.0") {
   const approvalPayload = {
-    schema_version: "approval-attestation@1.0", actor_id: "tester", approved_at: approvedAt,
+    schema_version: schemaVersion, actor_id: "tester", approved_at: approvedAt,
     bundle_sha256: sha256(JSON.stringify(bundleWithoutApproval)),
     ...(decision !== undefined ? { decision } : {}),
   };
@@ -63,12 +63,12 @@ function attachApproval(bundleWithoutApproval, approverPrivateKey, approverPubli
   };
 }
 
-function buildBundle(approvedAt, executedAt = "2026-12-21T00:00:00.000Z", decision = undefined) {
+function buildBundle(approvedAt, executedAt = "2026-12-21T00:00:00.000Z", decision = undefined, schemaVersion = undefined) {
   const signer = generateKeyPairSync("ed25519");
   const signerPem = signer.publicKey.export({ type: "spki", format: "pem" }).toString();
   const approver = generateKeyPairSync("ed25519");
   const approverPem = approver.publicKey.export({ type: "spki", format: "pem" }).toString();
-  const bundle = attachApproval(selfTestBundle(signer.privateKey, signerPem, executedAt), approver.privateKey, approverPem, approvedAt, decision);
+  const bundle = attachApproval(selfTestBundle(signer.privateKey, signerPem, executedAt), approver.privateKey, approverPem, approvedAt, decision, schemaVersion);
   return { bundle, signerPem, approverPem };
 }
 
@@ -124,4 +124,14 @@ test("verifyBundleObject + Python verify(): fehlendes decision-Feld bleibt guelt
   assert.ok(!("decision" in bundle.approval_attestation), "Testfixture darf hier wirklich kein decision-Feld tragen");
   assert.deepEqual(verifyBundleObject(bundle, signerPem, approverPem), { ok: true });
   assert.deepEqual(pythonVerify(bundle, signerPem, approverPem), { ok: true, reason: "verified" });
+});
+
+// 22.12.2026 (eigener Fund, proaktiv nach der approved_at/decision-Runde: schema_version war im
+// approval_attestation NIE geprueft, anders als bei validation_attestation/reviewer_attestation,
+// die beide einen expliziten Vergleich gegen ihre Konstante haben.
+
+test("verifyBundleObject + Python verify(): falsches approval_attestation.schema_version wird abgelehnt", () => {
+  const { bundle, signerPem, approverPem } = buildBundle("2026-12-21T00:00:30Z", "2026-12-21T00:00:00.000Z", undefined, "approval-attestation@2.0");
+  assert.deepEqual(verifyBundleObject(bundle, signerPem, approverPem), { ok: false, reason: "approval_schema_mismatch" });
+  assert.deepEqual(pythonVerify(bundle, signerPem, approverPem), { ok: false, reason: "approval_schema_mismatch" });
 });
