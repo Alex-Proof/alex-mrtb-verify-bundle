@@ -560,6 +560,9 @@ TAMPER_EVIDENT_CAPABILITY = "memory.audit.tamper_evident@1.0"
 RECOVERY_VERIFIED_CAPABILITY = "memory.recovery.verified@1.0"
 DEVTASK_EXECUTION_CAPABILITY = "devtask.execution@1.0"
 CORE_SELF_TEST_CAPABILITY = "alex.core.self_test@1.0"
+# 24.12.2026 (externer Kritiker/A-054-Parity, eigener Fund): Parity zu ASSISTANT_ACTION_CAPABILITY
+# in verify.ts -- verify.py kannte diese capability bisher an keiner Stelle.
+ASSISTANT_ACTION_CAPABILITY = "assistant.action.request@1.0"
 MEMORY_WRITE_EVENT_PREFIX = "memory_write:"
 MEMORY_STATE_READ_EVENT_PREFIX = "memory_state_read:"
 TENANT_ACCESS_PROBE_EVENT_PREFIX = "tenant_access_probe:"
@@ -1375,6 +1378,21 @@ def verify(bundle: dict[str, Any], trusted_key: str | None = None, approval_key:
         customer_approval = customer_evidence.get("approval") if isinstance(customer_evidence.get("approval"), dict) else {}
         if isinstance(controller_evidence, dict) and customer_approval.get("approval_reference") != controller_evidence.get("approval_reference"):
             return False, "customer_approval_reference_mismatch"
+    # 24.12.2026 (externer Kritiker/A-054-Parity, eigener Fund): identisch zu verifyBundleObject() in
+    # verify.ts -- strukturelle Konsistenzpruefung VOR dem Trace-Outcome-Abgleich unten, damit ein
+    # Bundle ohne assistant_action_evidence nie als "inconclusive" durchlaeuft, sondern explizit
+    # abgelehnt wird. verify.py kannte ASSISTANT_ACTION_CAPABILITY bisher an keiner Stelle -- ein
+    # gefaelschtes oder nicht freigabepflichtiges assistant.action.request@1.0-Bundle lief hier
+    # bisher wie jedes andere durch.
+    if bundle.get("capability") == ASSISTANT_ACTION_CAPABILITY:
+        assistant_action_evidence = bundle.get("assistant_action_evidence")
+        if not isinstance(assistant_action_evidence, dict):
+            return False, "missing_assistant_action_evidence"
+        expected_action_digest = _sha256_canonical(assistant_action_evidence.get("action_payload"))
+        if assistant_action_evidence.get("action_digest") != expected_action_digest:
+            return False, "assistant_action_digest_mismatch"
+        if bundle.get("approval_attestation_required") is not True:
+            return False, "missing_assistant_action_approval_required_flag"
     # 06.11.2026 (Issue #9): Parity zu verifyBundleObject() in verify.ts (Zeilen 2051-2081) -- ausserhalb
     # von DEVTASK_V2_SCHEMA_VERSIONS muss eine der 7 bekannten capabilities den Trace-Outcome-Abgleich
     # per deriveOutcomeFromTrace() durchlaufen; eine fremde capability wird nur abgelehnt, wenn
