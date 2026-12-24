@@ -113,6 +113,22 @@ test("verifyBundleObject + Python verify(): decision='expired' wird abgelehnt", 
   assert.deepEqual(pythonVerify(bundle, signerPem, approverPem), { ok: false, reason: "approval_rejected" });
 });
 
+// 24.12.2026 (externer Kritiker, Anschlussfrage -- echter Fund, Parity-Luecke statt reinem
+// TS-Fund): explizites decision=null ist im JSON ein VORHANDENES Feld mit Wert null, nicht ein
+// fehlendes Feld. In Python kollabierten approval_payload.get("decision") fuer "fehlt" und fuer
+// "ist null" beide auf None -- approval_decision is not None war dann False, das Attestation lief
+// wie approved durch. TS unterschied das schon vorher korrekt (null !== undefined). Dieser Test
+// waere VOR dem Fix in Python rot gewesen (ok:true statt approval_rejected), obwohl TS schon
+// korrekt ablehnte -- die Parity-Assertion allein haette das nicht gezeigt, wenn man sie nur gegen
+// TS statt gegen den erwarteten Reason-String geprueft haette.
+test("verifyBundleObject + Python verify(): decision=null wird abgelehnt wie ein expliziter Negativwert, nicht wie ein fehlendes Feld behandelt", () => {
+  const { bundle, signerPem, approverPem } = buildBundle("2026-12-21T00:00:30Z", "2026-12-21T00:00:00.000Z", null);
+  assert.ok("decision" in bundle.approval_attestation, "Testfixture muss das Feld vorhanden, aber null tragen");
+  assert.equal(bundle.approval_attestation.decision, null);
+  assert.deepEqual(verifyBundleObject(bundle, signerPem, approverPem), { ok: false, reason: "approval_rejected" });
+  assert.deepEqual(pythonVerify(bundle, signerPem, approverPem), { ok: false, reason: "approval_rejected" });
+});
+
 test("verifyBundleObject + Python verify(): explizites decision='approved' bleibt gueltig (keine Regression)", () => {
   const { bundle, signerPem, approverPem } = buildBundle("2026-12-21T00:00:30Z", "2026-12-21T00:00:00.000Z", "approved");
   assert.deepEqual(verifyBundleObject(bundle, signerPem, approverPem), { ok: true });
