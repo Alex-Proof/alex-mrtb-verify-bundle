@@ -563,6 +563,10 @@ CORE_SELF_TEST_CAPABILITY = "alex.core.self_test@1.0"
 # 24.12.2026 (externer Kritiker/A-054-Parity, eigener Fund): Parity zu ASSISTANT_ACTION_CAPABILITY
 # in verify.ts -- verify.py kannte diese capability bisher an keiner Stelle.
 ASSISTANT_ACTION_CAPABILITY = "assistant.action.request@1.0"
+ASSISTANT_ACTION_REQUESTED_PREFIX = "assistant_action_requested:"
+# 24.12.2026 (A-097-Nachtrag, Parity zum Monorepo-Stand von _verifier.py/evidenceBundle.server.ts):
+# deklarierte Endzustaende ausser "verified", wenn ein Outcome-Event vorliegt.
+ASSISTANT_ACTION_OUTCOME_PREFIX = "assistant_action_outcome:"
 MEMORY_WRITE_EVENT_PREFIX = "memory_write:"
 MEMORY_STATE_READ_EVENT_PREFIX = "memory_state_read:"
 TENANT_ACCESS_PROBE_EVENT_PREFIX = "tenant_access_probe:"
@@ -688,6 +692,19 @@ def derive_outcome_from_trace(capability: str, events: list[str]) -> str:
 
     if capability == DEVTASK_EXECUTION_CAPABILITY:
         return _derive_devtask_base_outcome(events)
+
+    # 24.12.2026 (A-054/A-097-Nachtrag, Parity zum Monorepo-Stand von _verifier.py/
+    # evidenceBundle.server.ts -- in verify.py bisher fehlender Zweig, obwohl verify.ts
+    # deriveOutcomeFromTrace() diesen Fall bereits kennt).
+    if capability == ASSISTANT_ACTION_CAPABILITY:
+        outcome_event = next((raw for raw in events if raw.startswith(ASSISTANT_ACTION_OUTCOME_PREFIX)), None)
+        if outcome_event is not None:
+            declared = outcome_event[len(ASSISTANT_ACTION_OUTCOME_PREFIX):]
+            if declared in ("failed", "rejected_by_user", "expired_no_decision"):
+                return declared
+            return "inconclusive"
+        requested = any(raw.startswith(ASSISTANT_ACTION_REQUESTED_PREFIX) for raw in events)
+        return "verified" if requested else "inconclusive"
 
     return "inconclusive"
 
@@ -1404,7 +1421,7 @@ def verify(bundle: dict[str, Any], trusted_key: str | None = None, approval_key:
         known_capability = capability in (
             PROVENANCE_CAPABILITY, DELETE_ENFORCED_CAPABILITY, TENANT_ISOLATION_CAPABILITY,
             WRITE_INTEGRITY_CAPABILITY, TAMPER_EVIDENT_CAPABILITY, RECOVERY_VERIFIED_CAPABILITY,
-            DEVTASK_EXECUTION_CAPABILITY,
+            DEVTASK_EXECUTION_CAPABILITY, ASSISTANT_ACTION_CAPABILITY,
         )
         if not known_capability and trusted_key is not None:
             return False, f"unsupported_capability:{capability}"
