@@ -219,7 +219,9 @@ export interface EvidenceBundle {
   executed_at: string;
   trace_events: string[];
   trace_hash_chain: string[];
-  outcome: "verified" | "failed" | "inconclusive";
+  // 24.12.2026 (A-097-Nachtrag, Parity zum Monorepo-Stand von evidenceBundle.server.ts):
+  // rejected_by_user/expired_no_decision entstehen nur im ASSISTANT_ACTION_CAPABILITY-Pfad.
+  outcome: "verified" | "failed" | "inconclusive" | "rejected_by_user" | "expired_no_decision";
   // 01.09.2026: evidence-package@2.1, Teil der signierten Nutzlast (siehe Kommentar bei
   // CustomerEvidenceV1 oben und dem Zwilling in evidenceBundle.server.ts).
   customer_evidence?: CustomerEvidenceV1;
@@ -1692,6 +1694,9 @@ const DEVTASK_EXECUTION_CAPABILITY = "devtask.execution@1.0";
 // in evidence/mrtb/evidenceBundle.server.ts im Alex-Monorepo (kein Shared Import).
 const ASSISTANT_ACTION_CAPABILITY = "assistant.action.request@1.0";
 const ASSISTANT_ACTION_REQUESTED_PREFIX = "assistant_action_requested:";
+// 24.12.2026 (A-097-Nachtrag, Parity zum Monorepo-Stand von evidenceBundle.server.ts):
+// deklarierte Endzustaende ausser "verified", wenn ein Outcome-Event vorliegt.
+const ASSISTANT_ACTION_OUTCOME_PREFIX = "assistant_action_outcome:";
 // 06.11.2026 (Nachtrag zum unsupported_capability-Default-Deny, Issue #13): getCoreReadiness()
 // signiert einen reinen Signatur-Rundlauf-Probe damit, ohne je ein capability-spezifisches
 // trace_events-Format zu erzeugen.
@@ -2430,7 +2435,7 @@ function parseProvenanceEvent(event: string): ProvenanceTraceEvent | null {
 // (evaluateDevTaskExecutionTraceOutcome() in evidenceBundle.server.ts) bei einem
 // devtask_scope_violation-Event dasselbe Ergebnis liefern -- kein neuer CLI-Oberflaechen-Umfang,
 // nur Testbarkeit, gleiche Konvention wie der bestehende verifyBundleObject()-Export.
-export function deriveOutcomeFromTrace(capability: string, events: string[]): "verified" | "failed" | "inconclusive" {
+export function deriveOutcomeFromTrace(capability: string, events: string[]): "verified" | "failed" | "inconclusive" | "rejected_by_user" | "expired_no_decision" {
   if (capability === PROVENANCE_CAPABILITY) {
     const writes = events.map(parseProvenanceEvent).filter((event): event is ProvenanceTraceEvent => Boolean(event));
     if (writes.length === 0) {
@@ -2546,7 +2551,19 @@ export function deriveOutcomeFromTrace(capability: string, events: string[]): "v
 
   // A-054 (29.11.2026, generischer Assistenten-Connector): identisch zu
   // evaluateAssistantActionTraceOutcome() in evidence/mrtb/evidenceBundle.server.ts.
+  // A-054 (29.11.2026) / A-097-Nachtrag (24.12.2026, Parity zum Monorepo-Stand von
+  // evidenceBundle.server.ts): ein assistant_action_outcome-Event meldet ein deklariertes
+  // Endergebnis ausser "verified" explizit, statt es nur implizit ueber das Fehlen des
+  // requested-Events als "inconclusive" durchlaufen zu lassen.
   if (capability === ASSISTANT_ACTION_CAPABILITY) {
+    const outcomeEvent = events.find((e) => e.startsWith(ASSISTANT_ACTION_OUTCOME_PREFIX));
+    if (outcomeEvent) {
+      const declared = outcomeEvent.slice(ASSISTANT_ACTION_OUTCOME_PREFIX.length);
+      if (declared === "failed" || declared === "rejected_by_user" || declared === "expired_no_decision") {
+        return declared;
+      }
+      return "inconclusive";
+    }
     const requested = events.some((e) => e.startsWith(ASSISTANT_ACTION_REQUESTED_PREFIX));
     return requested ? "verified" : "inconclusive";
   }
@@ -2770,7 +2787,9 @@ export function deriveDevTaskV2Outcome(events: string[], controller: DevTaskCont
     if (JSON.stringify(controller.test_integrity_policy) !== JSON.stringify(expectedTestPolicy)) return "failed";
     if (expectedTestPolicy.status === "failed") return "failed";
   }
-  const base = deriveOutcomeFromTrace(DEVTASK_EXECUTION_CAPABILITY, events);
+  // DEVTASK_EXECUTION_CAPABILITY liefert nie rejected_by_user/expired_no_decision (A-097 -- nur
+  // ASSISTANT_ACTION_CAPABILITY-Zweig); enge Assertion statt diese Funktionssignatur zu erweitern.
+  const base = deriveOutcomeFromTrace(DEVTASK_EXECUTION_CAPABILITY, events) as "verified" | "failed" | "inconclusive";
   if (base !== "verified") return base;
   const context = events.map((e) => parseDevTaskEvent<DevTaskExecutionContextTraceEvent>(e, DEVTASK_EXECUTION_CONTEXT_PREFIX)).find(Boolean) ?? null;
   const validation = events.map((e) => parseDevTaskEvent<DevTaskValidationTraceEvent>(e, DEVTASK_VALIDATION_PREFIX)).find(Boolean) ?? null;
@@ -4521,7 +4540,7 @@ export function buildCustomerReadingViewDe(
       const states: Record<string, string> = { COMPLETED: "abgeschlossen", ABORTED: "abgebrochen", FAILED: "fehlgeschlagen" };
       add(1, `Protokollierter Ausfuehrungsstatus: ${states[value.outcome] ?? value.outcome}.`, [source]);
     }
-    const outcomes = { verified: "Die im Bundle verlangten Nachweise sind erfuellt.", failed: "Der Lauf erfuellt die Nachweisanforderungen nicht.", inconclusive: "Die Nachweise reichen fuer ein abschliessendes Ergebnis nicht aus." };
+    const outcomes: Record<string, string> = { verified: "Die im Bundle verlangten Nachweise sind erfuellt.", failed: "Der Lauf erfuellt die Nachweisanforderungen nicht.", inconclusive: "Die Nachweise reichen fuer ein abschliessendes Ergebnis nicht aus." };
     add(1, outcomes[bundle.outcome], ["/outcome", "/required_evidence"], bundle.outcome !== "verified");
     if (controller.result_reference) add(1, `Protokolliertes Ergebnis: ${controller.result_reference}`, ["/controller_evidence/result_reference"]);
     const repository = controller.repository_state;
