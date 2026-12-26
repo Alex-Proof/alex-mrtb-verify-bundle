@@ -166,6 +166,20 @@ function parseStrictIso8601UtcSortKey(value: string): string | null {
 // (spec/devtask.execution@1.0.md, Abschnitt "Aenderungsregel"). Eine fehlende Zeitzone wird als UTC
 // gelesen; das schwaecht nichts, weil kein Vergleichswert mehr von approved_at abhaengt.
 const APPROVED_AT_COMPONENTS = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?Z?$/;
+// 26.12.2026 (externer Kritiker, Bluesky-DM): fehlendes decision-Feld lief bisher IMMER als
+// "approved" durch -- die Rueckwaertskompatibilitaet war fuer genau EIN eingefrorenes Bundle
+// (independence/demo-pr-38.json, signiert vor Einfuehrung des Feldes) gedacht, aber nie an dieses
+// Bundle gebunden. Jedes signierte approval_attestation ohne decision-Feld erbte die Ausnahme,
+// nicht nur das eine Demo-Bundle. Jetzt hart auf dessen bekannte signature UND bundle_sha256
+// gepinnt -- beide muessen uebereinstimmen (gleiches Muster wie in core/evidenceBundle.server.ts).
+const FROZEN_DEMO_PR_38_APPROVAL_ATTESTATION_SIGNATURE =
+  "dOhoFT69s1njoYBrBmkvvLrawPkjKY1iLQaRkrTM+AcIjlzYi6/UW0rvir/YGeV9QBnmJ7mj/6hMZA4MzEYUBQ==";
+const FROZEN_DEMO_PR_38_APPROVAL_ATTESTATION_BUNDLE_SHA256 =
+  "1d4bcc6bbfd7dded5d8ef0fe5cbe2febf00cbd07bd9e2b1b1456fa509cd3ab03";
+function isFrozenDemoPr38ApprovalAttestation(signature: string, bundleSha256: unknown): boolean {
+  return signature === FROZEN_DEMO_PR_38_APPROVAL_ATTESTATION_SIGNATURE
+    && bundleSha256 === FROZEN_DEMO_PR_38_APPROVAL_ATTESTATION_BUNDLE_SHA256;
+}
 function isValidApprovedAtFormat(value: string): boolean {
   const m = APPROVED_AT_COMPONENTS.exec(value);
   if (!m) return false;
@@ -1058,8 +1072,10 @@ export function verifyVerifierBindingManifestV1(
     // reviewer_attestation vor deren laengst bestehendem "decision !== approved"-Check (Zeile
     // 194 oben). Fehlendes Feld bleibt "approved" (Rueckwaertskompatibilitaet zu
     // independence/demo-pr-38.json, das die alte, feldlose Form traegt).
-    if (approvalPayload.decision !== undefined && approvalPayload.decision !== "approved") {
-      return { ok: false, reason: "approval_rejected" };
+    if (approvalPayload.decision !== undefined) {
+      if (approvalPayload.decision !== "approved") return { ok: false, reason: "approval_rejected" };
+    } else if (!isFrozenDemoPr38ApprovalAttestation(approvalSignature, approvalPayload.bundle_sha256)) {
+      return { ok: false, reason: "approval_decision_missing" };
     }
   }
 
@@ -3039,7 +3055,11 @@ export function verifyBundleObject(bundleIn: EvidenceBundle, trustedPublicKey?: 
     // 22.12.2026 (externer Kritiker, Anschlussfrage zum A-078-Strang -- identischer Fix wie im
     // Manifest-Pfad oben, s. dortiger Kommentar): decision != "approved" lehnt ab, fehlendes Feld
     // bleibt "approved" (Rueckwaertskompatibilitaet).
-    if (approvalPayload.decision !== undefined && approvalPayload.decision !== "approved") return { ok: false, reason: "approval_rejected" };
+    if (approvalPayload.decision !== undefined) {
+      if (approvalPayload.decision !== "approved") return { ok: false, reason: "approval_rejected" };
+    } else if (!isFrozenDemoPr38ApprovalAttestation(approvalSignature, approvalPayload.bundle_sha256)) {
+      return { ok: false, reason: "approval_decision_missing" };
+    }
   }
 
   const rebuilt = buildHashChain(bundle.trace_events);
