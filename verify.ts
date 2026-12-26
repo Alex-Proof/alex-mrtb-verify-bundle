@@ -348,13 +348,17 @@ interface ObserverSignaturePayload {
  *  tampered bundle payload could pass under a genuine signature issued for a DIFFERENT hash. */
 export function verifyObserverReceiptSignatureOffline<T extends {
   bundle_id: string; run_id: string; observer_receipt?: ObserverReceipt; epistemic_gate?: unknown; receipt_chain_entry?: unknown; independent_verifier_attestation?: unknown;
+  // 18.12.2026: evidence_proof_levels (core/mrtb/evidenceBundle.server.ts) attaches even later than
+  // receipt_chain_entry/independent_verifier_attestation -- same exclusion reason, otherwise every
+  // bundle carrying both fields would falsely report observer_signature_invalid.
+  evidence_proof_levels?: unknown;
 }>(bundle: T, observerSigningPublicKeyPem?: string): { ok: boolean; reason?: string } {
   const receipt = bundle.observer_receipt;
   if (!receipt) return { ok: false, reason: "not_applicable_no_observer_receipt" };
   if (!receipt.signature) return { ok: false, reason: "signature_missing" };
   if (!observerSigningPublicKeyPem) return { ok: false, reason: "no_observer_signing_public_key_pinned" };
 
-  const { observer_receipt, epistemic_gate, receipt_chain_entry: _chainEntry, independent_verifier_attestation: _independentVerifierIgnored, ...withoutObserverReceipt } = bundle;
+  const { observer_receipt, epistemic_gate, receipt_chain_entry: _chainEntry, independent_verifier_attestation: _independentVerifierIgnored, evidence_proof_levels: _evidenceProofLevelsIgnored, ...withoutObserverReceipt } = bundle;
   const bundleSha256 = sha256(JSON.stringify(withoutObserverReceipt));
   const payload: ObserverSignaturePayload = {
     schema_version: OBSERVER_SIGNATURE_SCHEMA, entry_type: "bundle_attestation@1.0",
@@ -493,9 +497,13 @@ export function validateClaimDecomposition(artifact: ClaimDecomposition, origina
 /** receipt_chain_entry (ADR 06 / vNext 4.12) haengt als AEUSSERSTE Schicht nach epistemic_gate an
  *  und war nie Teil einer inneren Signatur/Hash-Bindung -- jede innere Pruefung entfernt ihn zuerst.
  *  Identisch zu withoutReceiptChainEntry() in core/mrtb/evidenceBundle.server.ts (kein Shared Import).
- *  Der Ketten-Eintrag selbst wird von diesem Offline-Verifier NICHT geprueft. */
+ *  Der Ketten-Eintrag selbst wird von diesem Offline-Verifier NICHT geprueft.
+ *  18.12.2026: evidence_proof_levels haengt in der Produktions-Pipeline noch spaeter an als
+ *  receipt_chain_entry -- gleicher Ausschlussgrund, hier mit entfernt, da jede innere Pruefung ueber
+ *  diese Funktion vorfiltert. */
 export function withoutReceiptChainEntry<T extends object>(bundle: T): T {
-  const { receipt_chain_entry: _chainEntry, ...inner } = bundle as T & { receipt_chain_entry?: unknown };
+  const { receipt_chain_entry: _chainEntry, evidence_proof_levels: _evidenceProofLevelsIgnored, ...inner } =
+    bundle as T & { receipt_chain_entry?: unknown; evidence_proof_levels?: unknown };
   return inner as T;
 }
 
