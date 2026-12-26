@@ -157,7 +157,14 @@ test("verifier-binding-manifest: a tampered approval signature is rejected even 
   const tampered = { ...bundle, approval_attestation: { ...bundle.approval_attestation, signature: Buffer.from("not-a-real-signature").toString("base64") } };
   const manifest = buildVerifierBindingManifestV1(tampered);
 
+  // 21.12.2026 (Anschlussfrage des externen Kritikers an a8f451e): sourceBundle() hat
+  // approval_attestation_required=false, dennoch ein angehaengtes approval_attestation --
+  // verifyBundleObject() prueft eine vorhandene Attestation seitdem IMMER, unabhaengig von der
+  // Flag (vorher: komplett uebersprungen bei required:false). Der Fehler wird dadurch bereits im
+  // verifyBundleObject()-Vorlauf von verifyVerifierBindingManifestV1() gefangen (source_bundle_-
+  // Praefix), bevor die separate, weiter unten liegende Manifest-eigene Pruefung ueberhaupt
+  // erreicht wird -- derselbe Fehlergrund, nur frueher und praefixiert.
   const tsResult = verifyVerifierBindingManifestV1(manifest, tampered, pem, approvalPem);
-  assert.equal(tsResult.reason, "invalid_approval_signature");
-  assert.equal(pythonVerify(manifest, tampered, pem, approvalPem), "invalid_approval_signature");
+  assert.equal(tsResult.reason, "source_bundle_invalid_approval_signature");
+  assert.equal(pythonVerify(manifest, tampered, pem, approvalPem), "source_bundle_invalid_approval_signature");
 });
