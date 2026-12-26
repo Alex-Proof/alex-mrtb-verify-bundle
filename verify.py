@@ -382,9 +382,10 @@ def verify_rfc3161_binding(bundle: dict[str, Any]) -> tuple[bool, str | None]:
     # 06.11.2026 (externe Kritik, GitHub-Issue #10): receipt_chain_entry (ADR 06 / vNext 4.12)
     # haengt als AEUSSERSTE Schicht an und war nie Teil der gehashten Nutzlast -- fehlte hier
     # bisher, identisch zu withoutReceiptChainEntry() in verify.ts.
+    # 18.12.2026: evidence_proof_levels haengt noch spaeter an als receipt_chain_entry, gleicher Grund.
     payload = {
         key: value for key, value in bundle.items()
-        if key not in ("rfc3161_timestamp", "approval_attestation", "observer_receipt", "epistemic_gate", "receipt_chain_entry")
+        if key not in ("rfc3161_timestamp", "approval_attestation", "observer_receipt", "epistemic_gate", "receipt_chain_entry", "evidence_proof_levels")
     }
     if sha256_bytes(compact(payload)) != timestamp.get("timestamped_sha256"):
         return False, "timestamp_hash_mismatch"
@@ -406,9 +407,10 @@ def verify_observer_receipt_signature_offline(bundle: dict[str, Any], observer_k
         return False, "signature_missing"
     if not observer_key:
         return False, "no_observer_signing_public_key_pinned"
+    # 18.12.2026: evidence_proof_levels haengt noch spaeter an als receipt_chain_entry, gleicher Grund.
     without_receipt = {
         key: value for key, value in bundle.items()
-        if key not in ("observer_receipt", "epistemic_gate", "receipt_chain_entry")
+        if key not in ("observer_receipt", "epistemic_gate", "receipt_chain_entry", "evidence_proof_levels")
     }
     payload = {
         "schema_version": "observer-signature@1.0", "entry_type": "bundle_attestation@1.0",
@@ -1155,7 +1157,8 @@ def verify(bundle: dict[str, Any], trusted_key: str | None = None, approval_key:
     # bisher komplett, identisch zu withoutReceiptChainEntry() in verify.ts. Ohne diesen Strip
     # lehnte dieser Verifier jedes sonst gueltige Bundle mit receipt_chain_entry ab
     # (invalid_signature, weil receipt_chain_entry in den gehashten Payload mit einfloss).
-    bundle = {key: value for key, value in bundle.items() if key != "receipt_chain_entry"}
+    # 18.12.2026: evidence_proof_levels haengt noch spaeter an, gleicher Grund.
+    bundle = {key: value for key, value in bundle.items() if key not in ("receipt_chain_entry", "evidence_proof_levels")}
     schema_version = bundle.get("schema_version")
     is_v2 = schema_version in DEVTASK_V2_SCHEMA_VERSIONS
 
@@ -1421,7 +1424,8 @@ def verify(bundle: dict[str, Any], trusted_key: str | None = None, approval_key:
 def verify_epistemic_gate_binding(bundle: dict[str, Any], trusted_key: str) -> tuple[bool, str | None]:
     # 06.11.2026 (externe Kritik, GitHub-Issue #10): receipt_chain_entry haengt NACH epistemic_gate
     # an und war nie Teil der gehashten Nutzlast -- identisch zu withoutReceiptChainEntry() in verify.ts.
-    bundle = {key: value for key, value in bundle.items() if key != "receipt_chain_entry"}
+    # 18.12.2026: evidence_proof_levels haengt noch spaeter an, gleicher Grund.
+    bundle = {key: value for key, value in bundle.items() if key not in ("receipt_chain_entry", "evidence_proof_levels")}
     attestation = bundle.get("epistemic_gate")
     if not attestation:
         return False, "epistemic_gate_not_attached"
