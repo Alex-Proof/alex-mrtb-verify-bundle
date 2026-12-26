@@ -72,7 +72,7 @@ function sourceBundle({ withCiResult = true, withApproval = true } = {}) {
   if (withApproval) {
     const approvalKeys = generateKeyPairSync("ed25519");
     const approvalPem = approvalKeys.publicKey.export({ type: "spki", format: "pem" }).toString();
-    const approvalPayload = { schema_version: "approval-attestation@1.0", actor_id: "andre", approved_at: "2026-10-31T00:00:30Z", bundle_sha256: sha256(JSON.stringify(bundle)) };
+    const approvalPayload = { schema_version: "approval-attestation@1.0", actor_id: "andre", approved_at: "2026-10-31T00:00:30Z", bundle_sha256: sha256(JSON.stringify(bundle)), decision: "approved" };
     const approvalSignature = sign(null, Buffer.from(JSON.stringify(approvalPayload), "utf8"), approvalKeys.privateKey).toString("base64");
     bundle = { ...bundle, approval_attestation: { ...approvalPayload, signer_key_id: `ed25519:${sha256(approvalPem)}`, public_key: approvalPem, signature: approvalSignature } };
     return { bundle, pem, approvalPem };

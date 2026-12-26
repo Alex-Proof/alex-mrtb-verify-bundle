@@ -1340,8 +1340,13 @@ def verify(bundle: dict[str, Any], trusted_key: str | None = None, approval_key:
         # signiertes "decision": null lief bisher als "approved" durch. "decision" in ... statt
         # .get(...) is not None, um Anwesenheit von Wert zu trennen (Parity zu verify.ts, wo
         # null !== undefined bereits korrekt ablehnt).
-        if "decision" in approval_payload and approval_payload["decision"] != "approved":
-            return False, "approval_rejected"
+        if "decision" in approval_payload:
+            if approval_payload["decision"] != "approved":
+                return False, "approval_rejected"
+        elif not _is_frozen_demo_pr_38_approval_attestation(
+            attestation.get("signature"), approval_payload.get("bundle_sha256")
+        ):
+            return False, "approval_decision_missing"
         # 06.09.2026 (identischer Fix wie verify.ts/evidenceBundle.server.ts): observer_receipt wird
         # in der Produktions-Pipeline immer erst NACH attachApprovalAttestation() angehaengt --
         # bundle_sha256 wurde ohne dieses Feld berechnet und muss hier ebenso ausgeschlossen werden.
@@ -1585,6 +1590,25 @@ def _iso8601_utc_sort_key(value: Any) -> str | None:
 # fehlendes "Z" sind erlaubt (RFC 3339 Abschnitt 5.6, plus independence/demo-pr-38.json nutzt genau
 # dieses Alt-Format, eingefroren 06.09.2026 vor dieser Haertung).
 _APPROVED_AT_COMPONENTS = re.compile(r"^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?Z?$")
+
+
+# 26.12.2026 (externer Kritiker, Bluesky-DM, Parity zu verify.ts): fehlendes decision-Feld lief
+# bisher IMMER als "approved" durch -- die Ausnahme war fuer genau EIN eingefrorenes Bundle
+# (independence/demo-pr-38.json, signiert vor Einfuehrung des Feldes) gedacht, aber nie daran
+# gebunden. Jetzt hart auf dessen bekannte signature UND bundle_sha256 gepinnt.
+_FROZEN_DEMO_PR_38_APPROVAL_ATTESTATION_SIGNATURE = (
+    "dOhoFT69s1njoYBrBmkvvLrawPkjKY1iLQaRkrTM+AcIjlzYi6/UW0rvir/YGeV9QBnmJ7mj/6hMZA4MzEYUBQ=="
+)
+_FROZEN_DEMO_PR_38_APPROVAL_ATTESTATION_BUNDLE_SHA256 = (
+    "1d4bcc6bbfd7dded5d8ef0fe5cbe2febf00cbd07bd9e2b1b1456fa509cd3ab03"
+)
+
+
+def _is_frozen_demo_pr_38_approval_attestation(signature: Any, bundle_sha256: Any) -> bool:
+    return (
+        signature == _FROZEN_DEMO_PR_38_APPROVAL_ATTESTATION_SIGNATURE
+        and bundle_sha256 == _FROZEN_DEMO_PR_38_APPROVAL_ATTESTATION_BUNDLE_SHA256
+    )
 
 
 def _is_valid_approved_at_format(value: Any) -> bool:
@@ -2050,8 +2074,13 @@ def verify_verifier_binding_manifest_v1(manifest: dict[str, Any], bundle: dict[s
         # 24.12.2026 (externer Kritiker, Anschlussfrage -- identischer Fix wie im verify()-Pfad
         # oben, s. dortiger Kommentar): "decision" in ... statt .get(...) is not None, sonst
         # laesst explizites decision:null wie ein fehlendes Feld durch.
-        if "decision" in approval_payload and approval_payload["decision"] != "approved":
-            return False, "approval_rejected"
+        if "decision" in approval_payload:
+            if approval_payload["decision"] != "approved":
+                return False, "approval_rejected"
+        elif not _is_frozen_demo_pr_38_approval_attestation(
+            attestation.get("signature"), approval_payload.get("bundle_sha256")
+        ):
+            return False, "approval_decision_missing"
 
     timestamp = bundle.get("rfc3161_timestamp")
     if timestamp:
