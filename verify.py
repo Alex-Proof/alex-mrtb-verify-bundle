@@ -1296,6 +1296,10 @@ def verify(bundle: dict[str, Any], trusted_key: str | None = None, approval_key:
     if isinstance(attestation, dict):
         if not approval_key:
             return False, "missing_approval_trust_anchor"
+        # 22.12.2026 (eigener Fund, Parity zu verify.ts, s. dortiger Kommentar): schema_version war
+        # hier NIE geprueft, anders als bei validation_attestation/reviewer_attestation.
+        if attestation.get("schema_version") != "approval-attestation@1.0":
+            return False, "approval_schema_mismatch"
         # 12.12.2026 (A-078-Nachtrag 2, Parity zu verifyBundleObject() in verify.ts): DER-Byte-
         # Vergleich statt PEM-Text, s. Kommentar bei embedded_matches_trusted oben.
         attestation_public_key = attestation.get("public_key")
@@ -1322,8 +1326,22 @@ def verify(bundle: dict[str, Any], trusted_key: str | None = None, approval_key:
         if same_key_material(attestation_public_key, embedded):
             return False, "approval_signer_not_independent"
         approval_payload = {key: value for key, value in attestation.items() if key not in ("signature", "public_key", "signer_key_id")}
+        # 22.12.2026 (externer Kritiker, Anschlussfrage zum A-078-Strang -- Parity zu verify.ts, s.
+        # Kommentar bei _is_valid_approved_at_format()): nur Format/Kalender, keine Reihenfolge.
+        if not _is_valid_approved_at_format(approval_payload.get("approved_at")):
+            return False, "approval_timestamp_implausible"
         if not openssl_verify(approval_key, compact(approval_payload), str(attestation.get("signature", ""))):
             return False, "invalid_approval_signature"
+        # 22.12.2026 (externer Kritiker, Anschlussfrage zum A-078-Strang -- echter Fund, Parity zu
+        # verify.ts, s. dortiger Kommentar): decision != "approved" lehnt ab, fehlendes Feld bleibt
+        # "approved" (Rueckwaertskompatibilitaet zu independence/demo-pr-38.json).
+        # 24.12.2026 (externer Kritiker, Anschlussfrage -- echter Fund): .get("decision") liefert
+        # fuer fehlendes Feld UND fuer explizit gesetztes decision:null identisch None -- ein
+        # signiertes "decision": null lief bisher als "approved" durch. "decision" in ... statt
+        # .get(...) is not None, um Anwesenheit von Wert zu trennen (Parity zu verify.ts, wo
+        # null !== undefined bereits korrekt ablehnt).
+        if "decision" in approval_payload and approval_payload["decision"] != "approved":
+            return False, "approval_rejected"
         # 06.09.2026 (identischer Fix wie verify.ts/evidenceBundle.server.ts): observer_receipt wird
         # in der Produktions-Pipeline immer erst NACH attachApprovalAttestation() angehaengt --
         # bundle_sha256 wurde ohne dieses Feld berechnet und muss hier ebenso ausgeschlossen werden.
@@ -1557,6 +1575,26 @@ def _iso8601_utc_sort_key(value: Any) -> str | None:
     if not _is_valid_iso8601_utc_components(int(y), int(mo), int(d), int(h), int(mi), int(s)):
         return None
     return f"{y}{mo}{d}{h}{mi}{s}{(frac or '').ljust(9, '0')[:9]}"
+
+
+# 22.12.2026 (externer Kritiker, Anschlussfrage zum A-078-Strang -- Parity zu isValidApprovedAtFormat()
+# in verify.ts, s. dortiger Kommentar): approved_at wird NICHT gegen bundle["executed_at"] in eine
+# Reihenfolge gezwungen -- attachApprovalAttestation() im Kern-Monorepo nimmt approved_at als externe
+# Freigabe-Entscheidung (Telegram-Klick, Geraete-Signatur) entgegen, die legitim vor der fertigen
+# Bundle-Huelle liegen kann. Nur Format + Kalenderwert werden geprueft; Leerzeichen statt "T" und
+# fehlendes "Z" sind erlaubt (RFC 3339 Abschnitt 5.6, plus independence/demo-pr-38.json nutzt genau
+# dieses Alt-Format, eingefroren 06.09.2026 vor dieser Haertung).
+_APPROVED_AT_COMPONENTS = re.compile(r"^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?Z?$")
+
+
+def _is_valid_approved_at_format(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    m = _APPROVED_AT_COMPONENTS.match(value)
+    if not m:
+        return False
+    y, mo, d, h, mi, s = m.groups()
+    return _is_valid_iso8601_utc_components(int(y), int(mo), int(d), int(h), int(mi), int(s))
 
 
 def verify_reviewer_attestation(
@@ -1986,6 +2024,9 @@ def verify_verifier_binding_manifest_v1(manifest: dict[str, Any], bundle: dict[s
         if not approval_key:
             return False, "missing_approval_trust_anchor"
         normalized_approval_key = normalize_pem(approval_key)
+        # 22.12.2026 (eigener Fund, Parity zum verify()-Pfad oben, s. dortiger Kommentar).
+        if attestation.get("schema_version") != "approval-attestation@1.0":
+            return False, "approval_schema_mismatch"
         attestation_public_key = attestation.get("public_key")
         # 09.12.2026 (A-075/A-078-Nachtrag, externer Kritiker): DER-Byte-Vergleich statt PEM-Text/
         # Hash-Text-Vergleich, s. Kommentar bei same_key_material()/_canonical_key_body_for_hash() oben.
@@ -1998,8 +2039,19 @@ def verify_verifier_binding_manifest_v1(manifest: dict[str, Any], bundle: dict[s
         if same_key_material(attestation_public_key, bundle.get("public_key")):
             return False, "approval_signer_not_independent"
         approval_payload = {key: value for key, value in attestation.items() if key not in ("signature", "public_key", "signer_key_id")}
+        # 22.12.2026 (externer Kritiker, Anschlussfrage zum A-078-Strang -- Parity zu verify.ts/zum
+        # verify()-Pfad oben, s. Kommentar bei _is_valid_approved_at_format()): nur Format/Kalender.
+        if not _is_valid_approved_at_format(approval_payload.get("approved_at")):
+            return False, "approval_timestamp_implausible"
         if not openssl_verify(approval_key, compact(approval_payload), str(attestation.get("signature", ""))):
             return False, "invalid_approval_signature"
+        # 22.12.2026 (externer Kritiker, Anschlussfrage zum A-078-Strang -- identischer Fix wie im
+        # verify()-Pfad oben, s. dortiger Kommentar): decision != "approved" lehnt ab.
+        # 24.12.2026 (externer Kritiker, Anschlussfrage -- identischer Fix wie im verify()-Pfad
+        # oben, s. dortiger Kommentar): "decision" in ... statt .get(...) is not None, sonst
+        # laesst explizites decision:null wie ein fehlendes Feld durch.
+        if "decision" in approval_payload and approval_payload["decision"] != "approved":
+            return False, "approval_rejected"
 
     timestamp = bundle.get("rfc3161_timestamp")
     if timestamp:
