@@ -18,6 +18,7 @@ permissions:
   contents: read
   pull-requests: read
   statuses: write
+  checks: write
 
 env:
   COOLDOWN_HOURS: 24
@@ -26,6 +27,15 @@ env:
 jobs:
   # Runs once per open PR per hour, so a PR that only needed to wait out the
   # clock goes green without anyone having to push a new commit.
+  #
+  # Branch protection requires the check-this-pr *check run* (the job below),
+  # not a commit status. Posting only to the "critical-file-cooldown" status
+  # context here looked like it satisfied that contract, but it updated a
+  # context nothing actually requires -- the real check-this-pr run from PR
+  # creation stayed "failure" forever once the cooldown wasn't met yet, even
+  # after the cooldown later passed, because nothing ever re-ran or replaced
+  # it. This job now also creates a fresh check-this-pr check run with the
+  # same, now-current verdict, which is what branch protection evaluates.
   recheck-open-prs:
     if: github.event_name == 'schedule'
     runs-on: ubuntu-latest
@@ -54,18 +64,26 @@ jobs:
             age_hours=$(( (now_epoch - created_epoch) / 3600 ))
 
             if [ "$touches_critical" = false ]; then
-              state="success"; desc="No security-critical file touched"
+              state="success"; conclusion="success"; desc="No security-critical file touched"
             elif [ "$age_hours" -ge "$COOLDOWN_HOURS" ]; then
-              state="success"; desc="Cooldown satisfied (open ${age_hours}h >= ${COOLDOWN_HOURS}h)"
+              state="success"; conclusion="success"; desc="Cooldown satisfied (open ${age_hours}h >= ${COOLDOWN_HOURS}h)"
             else
-              state="pending"; desc="Cooldown: open ${age_hours}h/${COOLDOWN_HOURS}h on a security-critical file"
+              state="pending"; conclusion="failure"; desc="Cooldown: open ${age_hours}h/${COOLDOWN_HOURS}h on a security-critical file"
             fi
 
             gh api "repos/$repo/statuses/$sha" \
               -f state="$state" \
               -f context="critical-file-cooldown" \
               -f description="$desc" >/dev/null
-            echo "PR #$pr sha=$sha -> $state ($desc)"
+
+            jq -n \
+              --arg sha "$sha" \
+              --arg conclusion "$conclusion" \
+              --arg summary "$desc" \
+              '{name: "check-this-pr", head_sha: $sha, status: "completed", conclusion: $conclusion, output: {title: "Critical-file cooldown (hourly recheck)", summary: $summary}}' \
+              | gh api "repos/$repo/check-runs" --input - >/dev/null
+
+            echo "PR #$pr sha=$sha -> $state/$conclusion ($desc)"
           done
 
   # Gives instant feedback on open/push instead of making the author wait a
