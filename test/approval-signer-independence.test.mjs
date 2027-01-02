@@ -47,7 +47,7 @@ function selfTestBundle(privateKey, publicKey) {
 function attachApproval(bundleWithoutApproval, approverPrivateKey, approverPublicKey) {
   const approvalPayload = {
     schema_version: "approval-attestation@1.0", actor_id: "tester", approved_at: "2026-12-21T00:00:30Z",
-    bundle_sha256: sha256(JSON.stringify(bundleWithoutApproval)),
+    bundle_sha256: sha256(JSON.stringify(bundleWithoutApproval)), decision: "approved",
   };
   const approvalSignature = sign(null, Buffer.from(JSON.stringify(approvalPayload)), approverPrivateKey).toString("base64");
   return {
