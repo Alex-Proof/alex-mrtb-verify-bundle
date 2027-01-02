@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -73,25 +73,25 @@ function buildBundle(approvedAt, executedAt = "2026-12-21T00:00:00.000Z", decisi
 }
 
 test("verifyBundleObject + Python verify(): approved_at ohne Zeitanteil (1999-01-01) wird abgelehnt", () => {
-  const { bundle, signerPem, approverPem } = buildBundle("1999-01-01");
+  const { bundle, signerPem, approverPem } = buildBundle("1999-01-01", undefined, "approved");
   assert.deepEqual(verifyBundleObject(bundle, signerPem, approverPem), { ok: false, reason: "approval_timestamp_implausible" });
   assert.deepEqual(pythonVerify(bundle, signerPem, approverPem), { ok: false, reason: "approval_timestamp_implausible" });
 });
 
 test("verifyBundleObject + Python verify(): kalendarisch unmoegliches approved_at (2026-99-99T99:99:99Z) wird abgelehnt", () => {
-  const { bundle, signerPem, approverPem } = buildBundle("2026-99-99T99:99:99Z");
+  const { bundle, signerPem, approverPem } = buildBundle("2026-99-99T99:99:99Z", undefined, "approved");
   assert.deepEqual(verifyBundleObject(bundle, signerPem, approverPem), { ok: false, reason: "approval_timestamp_implausible" });
   assert.deepEqual(pythonVerify(bundle, signerPem, approverPem), { ok: false, reason: "approval_timestamp_implausible" });
 });
 
 test("verifyBundleObject + Python verify(): kalendervalides approved_at VOR executed_at bleibt gueltig (keine Reihenfolgenpruefung, Regression gegen den verworfenen ersten Entwurf)", () => {
-  const { bundle, signerPem, approverPem } = buildBundle("2026-12-20T23:50:00Z", "2026-12-21T00:00:00.000Z");
+  const { bundle, signerPem, approverPem } = buildBundle("2026-12-20T23:50:00Z", "2026-12-21T00:00:00.000Z", "approved");
   assert.deepEqual(verifyBundleObject(bundle, signerPem, approverPem), { ok: true });
   assert.deepEqual(pythonVerify(bundle, signerPem, approverPem), { ok: true, reason: "verified" });
 });
 
 test("verifyBundleObject + Python verify(): Alt-Format (Leerzeichen statt T, kein Z) bleibt gueltig -- Parity zu independence/demo-pr-38.json", () => {
-  const { bundle, signerPem, approverPem } = buildBundle("2026-12-20 23:59:30", "2026-12-21T00:00:00.000Z");
+  const { bundle, signerPem, approverPem } = buildBundle("2026-12-20 23:59:30", "2026-12-21T00:00:00.000Z", "approved");
   assert.deepEqual(verifyBundleObject(bundle, signerPem, approverPem), { ok: true });
   assert.deepEqual(pythonVerify(bundle, signerPem, approverPem), { ok: true, reason: "verified" });
 });
@@ -135,11 +135,21 @@ test("verifyBundleObject + Python verify(): explizites decision='approved' bleib
   assert.deepEqual(pythonVerify(bundle, signerPem, approverPem), { ok: true, reason: "verified" });
 });
 
-test("verifyBundleObject + Python verify(): fehlendes decision-Feld bleibt gueltig -- Rueckwaertskompatibilitaet zu independence/demo-pr-38.json (hat kein decision-Feld)", () => {
+test("verifyBundleObject + Python verify(): fehlendes decision-Feld wird abgelehnt, AUSSER es ist exakt das eingefrorene demo-pr-38-Bundle (26.12.2026, externer Kritiker)", () => {
   const { bundle, signerPem, approverPem } = buildBundle("2026-12-21T00:00:30Z", "2026-12-21T00:00:00.000Z", undefined);
   assert.ok(!("decision" in bundle.approval_attestation), "Testfixture darf hier wirklich kein decision-Feld tragen");
-  assert.deepEqual(verifyBundleObject(bundle, signerPem, approverPem), { ok: true });
-  assert.deepEqual(pythonVerify(bundle, signerPem, approverPem), { ok: true, reason: "verified" });
+  // Dieses synthetische Testbundle ist NICHT demo-pr-38 (andere signature/bundle_sha256) -- die
+  // Ausnahme darf sich nicht auf beliebige Bundles mit fehlendem decision-Feld erstrecken, nur
+  // auf das eine, bekannte, eingefrorene Bundle (gepinnt per signature UND bundle_sha256).
+  assert.deepEqual(verifyBundleObject(bundle, signerPem, approverPem), { ok: false, reason: "approval_decision_missing" });
+  assert.deepEqual(pythonVerify(bundle, signerPem, approverPem), { ok: false, reason: "approval_decision_missing" });
+});
+
+test("verifyBundleObject: das echte, eingefrorene independence/demo-pr-38.json (fehlendes decision-Feld, exakte signature+bundle_sha256) bleibt gueltig", () => {
+  const demoBundle = JSON.parse(readFileSync(new URL("../independence/demo-pr-38.json", import.meta.url), "utf8"));
+  assert.ok(!("decision" in demoBundle.approval_attestation), "demo-pr-38.json muss weiterhin ohne decision-Feld vorliegen");
+  const result = verifyBundleObject(demoBundle, readFileSync(new URL("../independence/trusted-evidence.pem", import.meta.url), "utf8"), readFileSync(new URL("../independence/trusted-approval.pem", import.meta.url), "utf8"));
+  assert.equal(result.ok, true, JSON.stringify(result));
 });
 
 // 22.12.2026 (eigener Fund, proaktiv nach der approved_at/decision-Runde: schema_version war im

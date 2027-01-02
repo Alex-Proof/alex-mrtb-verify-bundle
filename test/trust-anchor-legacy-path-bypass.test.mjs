@@ -173,6 +173,7 @@ function selfSignedApprovalRequiredBundle(privateKey, publicKey, approverPrivate
     actor_id: "tester",
     approved_at: new Date().toISOString(),
     bundle_sha256: createHash("sha256").update(JSON.stringify(bundleWithoutApproval)).digest("hex"),
+    decision: "approved",
   };
   const approvalSignature = sign(null, Buffer.from(JSON.stringify(approvalPayload)), approverPrivateKey).toString("base64");
   const approval_attestation = {

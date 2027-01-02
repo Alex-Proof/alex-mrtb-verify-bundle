@@ -84,7 +84,7 @@ function assistantActionBundle({ omitEvidence = false, tamperDigest = false, app
   if (!approvalRequired) return { bundle, approverPem: undefined, publicKeyPem };
   const approver = generateKeyPairSync("ed25519");
   const approverPem = approver.publicKey.export({ type: "spki", format: "pem" }).toString();
-  const approvalPayload = { schema_version: "approval-attestation@1.0", actor_id: "tester", approved_at: "2026-12-24T00:00:30Z", bundle_sha256: sha256(JSON.stringify(bundle)) };
+  const approvalPayload = { schema_version: "approval-attestation@1.0", actor_id: "tester", approved_at: "2026-12-24T00:00:30Z", bundle_sha256: sha256(JSON.stringify(bundle)), decision: "approved" };
   const approvalSignature = sign(null, Buffer.from(JSON.stringify(approvalPayload)), approver.privateKey).toString("base64");
   const withApproval = { ...bundle, approval_attestation: { ...approvalPayload, signer_key_id: `ed25519:${sha256(approverPem)}`, public_key: approverPem, signature: approvalSignature } };
   return { bundle: withApproval, approverPem, publicKeyPem };
