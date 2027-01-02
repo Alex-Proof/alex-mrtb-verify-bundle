@@ -11,6 +11,18 @@ import { z } from "zod";
 
 const RFC3161_SHA256_OID = "2.16.840.1.101.3.4.2.1";
 
+// 24.12.2026 (eigener Fund, Tool 2 aus tools/gapscan/field-mutation-fuzzer.mjs): jedes
+// Buffer.from(irgendeinSignaturfeld, "base64") in dieser Datei nahm bisher an, dass das Feld ein
+// String ist -- bei fehlendem/null/falsch typisiertem signature-Feld (egal ob Haupt-Bundle oder
+// ein angeflanschtes Attestation-Objekt wie approval_attestation) wirft Buffer.from() eine
+// unbehandelte TypeError statt geordnet abzulehnen, waehrend verify.py denselben Fall per
+// str()-Koerzion sauber zu invalid_signature/invalid_approval_signature macht. Ein leerer Buffer
+// laesst crypto.verify() selbst korrekt false liefern (keine Ausnahme), s. Test dazu --
+// funktional identisch zu einer ungueltigen Signatur.
+function toSignatureBuffer(value: unknown, encoding: "base64" | "base64url" = "base64"): Buffer {
+  return typeof value === "string" ? Buffer.from(value, encoding) : Buffer.alloc(0);
+}
+
 type ClaimLadder = "L0" | "L1" | "L2" | "L3" | "L4";
 
 export interface ValidationAttestationV1 {
@@ -84,7 +96,7 @@ export function verifyValidationAttestation(
   }
   if (attestation.environment_sha256 !== sha256(canonical(attestation.environment))) return { ok: false, reason: "environment_hash_mismatch" };
   if (![attestation.stdout_sha256, attestation.stderr_sha256, attestation.report_sha256].every(h => /^[a-f0-9]{64}$/.test(h))) return { ok: false, reason: "invalid_report_hash" };
-  if (!verify(null, Buffer.from(canonical(payload)), public_key, Buffer.from(signature, "base64"))) return { ok: false, reason: "invalid_validation_signature" };
+  if (!verify(null, Buffer.from(canonical(payload)), public_key, toSignatureBuffer(signature))) return { ok: false, reason: "invalid_validation_signature" };
   if (!attestation.passed || attestation.exit_code !== 0) return { ok: false, reason: "validation_failed" };
   return { ok: true };
 }
@@ -190,7 +202,7 @@ export function verifyReviewerAttestation(
   const reviewedAtKey = parseStrictIso8601UtcSortKey(attestation.reviewed_at);
   const completedAtKey = parseStrictIso8601UtcSortKey(validationCompletedAt);
   if (reviewedAtKey === null || completedAtKey === null || reviewedAtKey < completedAtKey) return { ok: false, reason: "review_timestamp_implausible" };
-  if (!verify(null, Buffer.from(canonical(payload)), public_key, Buffer.from(signature, "base64"))) return { ok: false, reason: "invalid_reviewer_signature" };
+  if (!verify(null, Buffer.from(canonical(payload)), public_key, toSignatureBuffer(signature))) return { ok: false, reason: "invalid_reviewer_signature" };
   if (attestation.decision !== "approved") return { ok: false, reason: "review_rejected" };
   return { ok: true };
 }
@@ -219,7 +231,9 @@ export interface EvidenceBundle {
   executed_at: string;
   trace_events: string[];
   trace_hash_chain: string[];
-  outcome: "verified" | "failed" | "inconclusive";
+  // 24.12.2026 (A-097-Nachtrag, Parity zum Monorepo-Stand von evidenceBundle.server.ts):
+  // rejected_by_user/expired_no_decision entstehen nur im ASSISTANT_ACTION_CAPABILITY-Pfad.
+  outcome: "verified" | "failed" | "inconclusive" | "rejected_by_user" | "expired_no_decision";
   // 01.09.2026: evidence-package@2.1, Teil der signierten Nutzlast (siehe Kommentar bei
   // CustomerEvidenceV1 oben und dem Zwilling in evidenceBundle.server.ts).
   customer_evidence?: CustomerEvidenceV1;
@@ -348,13 +362,17 @@ interface ObserverSignaturePayload {
  *  tampered bundle payload could pass under a genuine signature issued for a DIFFERENT hash. */
 export function verifyObserverReceiptSignatureOffline<T extends {
   bundle_id: string; run_id: string; observer_receipt?: ObserverReceipt; epistemic_gate?: unknown; receipt_chain_entry?: unknown; independent_verifier_attestation?: unknown;
+  // 18.12.2026: evidence_proof_levels (core/mrtb/evidenceBundle.server.ts) attaches even later than
+  // receipt_chain_entry/independent_verifier_attestation -- same exclusion reason, otherwise every
+  // bundle carrying both fields would falsely report observer_signature_invalid.
+  evidence_proof_levels?: unknown;
 }>(bundle: T, observerSigningPublicKeyPem?: string): { ok: boolean; reason?: string } {
   const receipt = bundle.observer_receipt;
   if (!receipt) return { ok: false, reason: "not_applicable_no_observer_receipt" };
   if (!receipt.signature) return { ok: false, reason: "signature_missing" };
   if (!observerSigningPublicKeyPem) return { ok: false, reason: "no_observer_signing_public_key_pinned" };
 
-  const { observer_receipt, epistemic_gate, receipt_chain_entry: _chainEntry, independent_verifier_attestation: _independentVerifierIgnored, ...withoutObserverReceipt } = bundle;
+  const { observer_receipt, epistemic_gate, receipt_chain_entry: _chainEntry, independent_verifier_attestation: _independentVerifierIgnored, evidence_proof_levels: _evidenceProofLevelsIgnored, ...withoutObserverReceipt } = bundle;
   const bundleSha256 = sha256(JSON.stringify(withoutObserverReceipt));
   const payload: ObserverSignaturePayload = {
     schema_version: OBSERVER_SIGNATURE_SCHEMA, entry_type: "bundle_attestation@1.0",
@@ -364,7 +382,7 @@ export function verifyObserverReceiptSignatureOffline<T extends {
   };
   let valid: boolean;
   try {
-    valid = verify(null, Buffer.from(canonical(payload), "utf8"), observerSigningPublicKeyPem, Buffer.from(receipt.signature, "base64"));
+    valid = verify(null, Buffer.from(canonical(payload), "utf8"), observerSigningPublicKeyPem, toSignatureBuffer(receipt.signature));
   } catch {
     return { ok: false, reason: "observer_signature_invalid" };
   }
@@ -493,9 +511,13 @@ export function validateClaimDecomposition(artifact: ClaimDecomposition, origina
 /** receipt_chain_entry (ADR 06 / vNext 4.12) haengt als AEUSSERSTE Schicht nach epistemic_gate an
  *  und war nie Teil einer inneren Signatur/Hash-Bindung -- jede innere Pruefung entfernt ihn zuerst.
  *  Identisch zu withoutReceiptChainEntry() in core/mrtb/evidenceBundle.server.ts (kein Shared Import).
- *  Der Ketten-Eintrag selbst wird von diesem Offline-Verifier NICHT geprueft. */
+ *  Der Ketten-Eintrag selbst wird von diesem Offline-Verifier NICHT geprueft.
+ *  18.12.2026: evidence_proof_levels haengt in der Produktions-Pipeline noch spaeter an als
+ *  receipt_chain_entry -- gleicher Ausschlussgrund, hier mit entfernt, da jede innere Pruefung ueber
+ *  diese Funktion vorfiltert. */
 export function withoutReceiptChainEntry<T extends object>(bundle: T): T {
-  const { receipt_chain_entry: _chainEntry, ...inner } = bundle as T & { receipt_chain_entry?: unknown };
+  const { receipt_chain_entry: _chainEntry, evidence_proof_levels: _evidenceProofLevelsIgnored, ...inner } =
+    bundle as T & { receipt_chain_entry?: unknown; evidence_proof_levels?: unknown };
   return inner as T;
 }
 
@@ -513,7 +535,7 @@ export function verifyEpistemicGateBinding(bundleIn: EvidenceBundle, trustedPubl
   if (payload.bundle_sha256 !== expectedBundleSha256) {
     return { ok: false, reason: "epistemic_gate_hash_mismatch" };
   }
-  if (!verify(null, Buffer.from(JSON.stringify(payload)), public_key, Buffer.from(signature, "base64"))) {
+  if (!verify(null, Buffer.from(JSON.stringify(payload)), public_key, toSignatureBuffer(signature))) {
     return { ok: false, reason: "invalid_epistemic_gate_signature" };
   }
   return { ok: true };
@@ -848,7 +870,7 @@ export function verifyWebauthnApprovalAssertionV1(assertion: WebauthnApprovalAss
   const authenticatorData = Buffer.from(assertion.authenticator_data, "base64url");
   const clientDataHash = createHash("sha256").update(Buffer.from(assertion.client_data_json, "base64url")).digest();
   const signedData = Buffer.concat([authenticatorData, clientDataHash]);
-  const signature = Buffer.from(assertion.signature, "base64url");
+  const signature = toSignatureBuffer(assertion.signature, "base64url");
 
   const valid = verify(verifyAlgorithm, signedData, keyObject, signature);
   return valid ? { ok: true } : { ok: false, reason: "invalid_webauthn_assertion" };
@@ -1047,7 +1069,7 @@ export function verifyVerifierBindingManifestV1(
     if (!isValidApprovedAtFormat(approvalPayload.approved_at)) {
       return { ok: false, reason: "approval_timestamp_implausible" };
     }
-    if (!verify(null, Buffer.from(JSON.stringify(approvalPayload)), approvalPublicKey, Buffer.from(approvalSignature, "base64"))) {
+    if (!verify(null, Buffer.from(JSON.stringify(approvalPayload)), approvalPublicKey, toSignatureBuffer(approvalSignature))) {
       return { ok: false, reason: "invalid_approval_signature" };
     }
     // 22.12.2026 (externer Kritiker, Anschlussfrage zum A-078-Strang -- echter Fund): decision war
@@ -1141,7 +1163,7 @@ export function verifyAgentPassportHistoryV1(bundle: AgentPassportHistoryExportV
   }
 
   const signedBytes = Buffer.from(canonical({ identity_line_id: bundle.identity_line_id, entries: bundle.entries }), "utf8");
-  const validSignature = verify(null, signedBytes, trustedPublicKey, Buffer.from(bundle.signature, "base64"));
+  const validSignature = verify(null, signedBytes, trustedPublicKey, toSignatureBuffer(bundle.signature));
   return validSignature ? { ok: true } : { ok: false, reason: "invalid_signature" };
 }
 
@@ -1177,7 +1199,7 @@ export function verifyAgentPassportCardV1(artifact: AgentPassportCardArtifactV1,
   const qrPayload = `alex:agent-passport:v1?identity=${identity}&receipt=${artifact.receipt_content_sha256}`;
   if (artifact.qr.format !== "qrcode" || artifact.qr.payload !== qrPayload) return { ok: false, reason: "qr_projection_mismatch" };
   const { signature, ...payload } = artifact;
-  return verify(null, Buffer.from(canonical(payload), "utf8"), trustedPublicKey, Buffer.from(signature, "base64"))
+  return verify(null, Buffer.from(canonical(payload), "utf8"), trustedPublicKey, toSignatureBuffer(signature))
     ? { ok: true }
     : { ok: false, reason: "invalid_signature" };
 }
@@ -1243,7 +1265,7 @@ export function verifyChallengeResponseArtifactV1(artifact: ChallengeResponseArt
   }
 
   const { signer_key_id, public_key, signature, ...payload } = artifact;
-  const validSignature = verify(null, Buffer.from(canonicalEvidenceJson(payload), "utf8"), public_key, Buffer.from(signature, "base64"));
+  const validSignature = verify(null, Buffer.from(canonicalEvidenceJson(payload), "utf8"), public_key, toSignatureBuffer(signature));
   return validSignature ? { ok: true } : { ok: false, reason: "invalid_signature" };
 }
 
@@ -1437,7 +1459,7 @@ export function verifyPhpExposureEvidenceArtifactV1(artifact: PhpExposureEvidenc
   }
 
   const { signer_key_id, public_key, signature, ...payload } = artifact;
-  const validSignature = verify(null, Buffer.from(canonicalEvidenceJson(payload), "utf8"), public_key, Buffer.from(signature, "base64"));
+  const validSignature = verify(null, Buffer.from(canonicalEvidenceJson(payload), "utf8"), public_key, toSignatureBuffer(signature));
   return validSignature ? { ok: true } : { ok: false, reason: "invalid_signature" };
 }
 
@@ -1684,6 +1706,9 @@ const DEVTASK_EXECUTION_CAPABILITY = "devtask.execution@1.0";
 // in evidence/mrtb/evidenceBundle.server.ts im Alex-Monorepo (kein Shared Import).
 const ASSISTANT_ACTION_CAPABILITY = "assistant.action.request@1.0";
 const ASSISTANT_ACTION_REQUESTED_PREFIX = "assistant_action_requested:";
+// 24.12.2026 (A-097-Nachtrag, Parity zum Monorepo-Stand von evidenceBundle.server.ts):
+// deklarierte Endzustaende ausser "verified", wenn ein Outcome-Event vorliegt.
+const ASSISTANT_ACTION_OUTCOME_PREFIX = "assistant_action_outcome:";
 // 06.11.2026 (Nachtrag zum unsupported_capability-Default-Deny, Issue #13): getCoreReadiness()
 // signiert einen reinen Signatur-Rundlauf-Probe damit, ohne je ein capability-spezifisches
 // trace_events-Format zu erzeugen.
@@ -2058,7 +2083,7 @@ export function verifyDelegationLinkSignature(link: DelegationLinkV1): Delegatio
   const bytes = Buffer.from(canonical(unsigned), "utf8");
   let ok: boolean;
   try {
-    ok = verify(null, bytes, signature.public_key, Buffer.from(signature.signature, "base64"));
+    ok = verify(null, bytes, signature.public_key, toSignatureBuffer(signature.signature));
   } catch {
     ok = false;
   }
@@ -2422,7 +2447,7 @@ function parseProvenanceEvent(event: string): ProvenanceTraceEvent | null {
 // (evaluateDevTaskExecutionTraceOutcome() in evidenceBundle.server.ts) bei einem
 // devtask_scope_violation-Event dasselbe Ergebnis liefern -- kein neuer CLI-Oberflaechen-Umfang,
 // nur Testbarkeit, gleiche Konvention wie der bestehende verifyBundleObject()-Export.
-export function deriveOutcomeFromTrace(capability: string, events: string[]): "verified" | "failed" | "inconclusive" {
+export function deriveOutcomeFromTrace(capability: string, events: string[]): "verified" | "failed" | "inconclusive" | "rejected_by_user" | "expired_no_decision" {
   if (capability === PROVENANCE_CAPABILITY) {
     const writes = events.map(parseProvenanceEvent).filter((event): event is ProvenanceTraceEvent => Boolean(event));
     if (writes.length === 0) {
@@ -2538,7 +2563,19 @@ export function deriveOutcomeFromTrace(capability: string, events: string[]): "v
 
   // A-054 (29.11.2026, generischer Assistenten-Connector): identisch zu
   // evaluateAssistantActionTraceOutcome() in evidence/mrtb/evidenceBundle.server.ts.
+  // A-054 (29.11.2026) / A-097-Nachtrag (24.12.2026, Parity zum Monorepo-Stand von
+  // evidenceBundle.server.ts): ein assistant_action_outcome-Event meldet ein deklariertes
+  // Endergebnis ausser "verified" explizit, statt es nur implizit ueber das Fehlen des
+  // requested-Events als "inconclusive" durchlaufen zu lassen.
   if (capability === ASSISTANT_ACTION_CAPABILITY) {
+    const outcomeEvent = events.find((e) => e.startsWith(ASSISTANT_ACTION_OUTCOME_PREFIX));
+    if (outcomeEvent) {
+      const declared = outcomeEvent.slice(ASSISTANT_ACTION_OUTCOME_PREFIX.length);
+      if (declared === "failed" || declared === "rejected_by_user" || declared === "expired_no_decision") {
+        return declared;
+      }
+      return "inconclusive";
+    }
     const requested = events.some((e) => e.startsWith(ASSISTANT_ACTION_REQUESTED_PREFIX));
     return requested ? "verified" : "inconclusive";
   }
@@ -2762,7 +2799,9 @@ export function deriveDevTaskV2Outcome(events: string[], controller: DevTaskCont
     if (JSON.stringify(controller.test_integrity_policy) !== JSON.stringify(expectedTestPolicy)) return "failed";
     if (expectedTestPolicy.status === "failed") return "failed";
   }
-  const base = deriveOutcomeFromTrace(DEVTASK_EXECUTION_CAPABILITY, events);
+  // DEVTASK_EXECUTION_CAPABILITY liefert nie rejected_by_user/expired_no_decision (A-097 -- nur
+  // ASSISTANT_ACTION_CAPABILITY-Zweig); enge Assertion statt diese Funktionssignatur zu erweitern.
+  const base = deriveOutcomeFromTrace(DEVTASK_EXECUTION_CAPABILITY, events) as "verified" | "failed" | "inconclusive";
   if (base !== "verified") return base;
   const context = events.map((e) => parseDevTaskEvent<DevTaskExecutionContextTraceEvent>(e, DEVTASK_EXECUTION_CONTEXT_PREFIX)).find(Boolean) ?? null;
   const validation = events.map((e) => parseDevTaskEvent<DevTaskValidationTraceEvent>(e, DEVTASK_VALIDATION_PREFIX)).find(Boolean) ?? null;
@@ -2976,7 +3015,7 @@ export function verifyBundleObject(bundleIn: EvidenceBundle, trustedPublicKey?: 
     null,
     Buffer.from(signedPayload),
     public_key,
-    Buffer.from(signature, "base64"),
+    toSignatureBuffer(signature),
   );
 
   if (!isValidSignature) {
@@ -3035,7 +3074,7 @@ export function verifyBundleObject(bundleIn: EvidenceBundle, trustedPublicKey?: 
     // Manifest-Pfad oben, s. Kommentar bei isValidApprovedAtFormat()): nur Format/Kalender, keine
     // Reihenfolge gegen bundle.executed_at.
     if (!isValidApprovedAtFormat(approvalPayload.approved_at)) return { ok: false, reason: "approval_timestamp_implausible" };
-    if (!verify(null, Buffer.from(JSON.stringify(approvalPayload)), approvalPublicKey, Buffer.from(approvalSignature, "base64"))) return { ok: false, reason: "invalid_approval_signature" };
+    if (!verify(null, Buffer.from(JSON.stringify(approvalPayload)), approvalPublicKey, toSignatureBuffer(approvalSignature))) return { ok: false, reason: "invalid_approval_signature" };
     // 22.12.2026 (externer Kritiker, Anschlussfrage zum A-078-Strang -- identischer Fix wie im
     // Manifest-Pfad oben, s. dortiger Kommentar): decision != "approved" lehnt ab, fehlendes Feld
     // bleibt "approved" (Rueckwaertskompatibilitaet).
@@ -3426,7 +3465,7 @@ export async function verifyRekorStapling(record: RevocationRecordV1): Promise<{
   // Ed25519/PureEdDSA requires algorithm=null for Node's crypto.verify() (unlike RSA/ECDSA, which
   // always expect a hash-algorithm string) -- exactly why this does NOT use @sigstore/verify's
   // higher-level Verifier/SignedEntity API (see type comment above).
-  if (!verify(null, baseArtifact, record.public_key_pem, Buffer.from(record.self_attestation_signature, "base64"))) {
+  if (!verify(null, baseArtifact, record.public_key_pem, toSignatureBuffer(record.self_attestation_signature))) {
     return { ok: false, reason: "self_attestation_signature_invalid" };
   }
 
@@ -3640,7 +3679,7 @@ async function checkPreCutoffGrandfatheredAllowlist(contentHash: string): Promis
   if (approvalPayload.allowlist_sha256 !== sha256(JSON.stringify(allowlistWithoutApproval))) {
     return { ok: false, reason: "grandfathered_allowlist_approval_hash_mismatch" };
   }
-  if (!verify(null, Buffer.from(JSON.stringify(approvalPayload)), approvalPublicKey, Buffer.from(approvalSignature, "base64"))) {
+  if (!verify(null, Buffer.from(JSON.stringify(approvalPayload)), approvalPublicKey, toSignatureBuffer(approvalSignature))) {
     return { ok: false, reason: "grandfathered_allowlist_invalid_approval_signature" };
   }
   return { ok: true };
@@ -4513,7 +4552,7 @@ export function buildCustomerReadingViewDe(
       const states: Record<string, string> = { COMPLETED: "abgeschlossen", ABORTED: "abgebrochen", FAILED: "fehlgeschlagen" };
       add(1, `Protokollierter Ausfuehrungsstatus: ${states[value.outcome] ?? value.outcome}.`, [source]);
     }
-    const outcomes = { verified: "Die im Bundle verlangten Nachweise sind erfuellt.", failed: "Der Lauf erfuellt die Nachweisanforderungen nicht.", inconclusive: "Die Nachweise reichen fuer ein abschliessendes Ergebnis nicht aus." };
+    const outcomes: Record<string, string> = { verified: "Die im Bundle verlangten Nachweise sind erfuellt.", failed: "Der Lauf erfuellt die Nachweisanforderungen nicht.", inconclusive: "Die Nachweise reichen fuer ein abschliessendes Ergebnis nicht aus." };
     add(1, outcomes[bundle.outcome], ["/outcome", "/required_evidence"], bundle.outcome !== "verified");
     if (controller.result_reference) add(1, `Protokolliertes Ergebnis: ${controller.result_reference}`, ["/controller_evidence/result_reference"]);
     const repository = controller.repository_state;
