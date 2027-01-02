@@ -241,3 +241,16 @@ test("verifyObserverReceiptSignatureOffline: TypeScript und Python lehnen eine m
   assert.deepEqual(verifyObserverReceiptSignatureOffline(tampered, publicKeyPem), { ok: false, reason: "observer_signature_invalid" });
   assert.deepEqual(pythonVerifyObserverSignature(tampered, publicKeyPem), { ok: false, reason: "observer_signature_invalid" });
 });
+
+// 18.12.2026: ruft verify_observer_receipt_signature_offline() DIREKT auf (wie oben), nicht ueber
+// verify()/verifyBundleObject() -- deren eigener Top-Level-Filter wuerde evidence_proof_levels schon
+// vor dieser Funktion entfernen und den Test damit vacuous machen (Mutation in dieser Funktion allein
+// wuerde dann nie auffallen). TypeScript und Python muessen beide ok:true bleiben, wenn
+// evidence_proof_levels erst NACH dem Signieren direkt an das observer_receipt-tragende Bundle
+// angehaengt wird.
+test("verifyObserverReceiptSignatureOffline: TypeScript und Python ignorieren evidence_proof_levels identisch (direkter Aufruf, ohne verify()-Vorfilter)", () => {
+  const { publicKeyPem, bundleWithReceipt } = signedObserverBundle();
+  const withLevels = { ...bundleWithReceipt, evidence_proof_levels: { schema_version: "evidence-proof-levels@1.0" } };
+  assert.deepEqual(verifyObserverReceiptSignatureOffline(withLevels, publicKeyPem), { ok: true });
+  assert.deepEqual(pythonVerifyObserverSignature(withLevels, publicKeyPem), { ok: true, reason: null });
+});

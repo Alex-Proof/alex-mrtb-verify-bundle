@@ -382,9 +382,10 @@ def verify_rfc3161_binding(bundle: dict[str, Any]) -> tuple[bool, str | None]:
     # 06.11.2026 (externe Kritik, GitHub-Issue #10): receipt_chain_entry (ADR 06 / vNext 4.12)
     # haengt als AEUSSERSTE Schicht an und war nie Teil der gehashten Nutzlast -- fehlte hier
     # bisher, identisch zu withoutReceiptChainEntry() in verify.ts.
+    # 18.12.2026: evidence_proof_levels haengt noch spaeter an als receipt_chain_entry, gleicher Grund.
     payload = {
         key: value for key, value in bundle.items()
-        if key not in ("rfc3161_timestamp", "approval_attestation", "observer_receipt", "epistemic_gate", "receipt_chain_entry")
+        if key not in ("rfc3161_timestamp", "approval_attestation", "observer_receipt", "epistemic_gate", "receipt_chain_entry", "evidence_proof_levels")
     }
     if sha256_bytes(compact(payload)) != timestamp.get("timestamped_sha256"):
         return False, "timestamp_hash_mismatch"
@@ -406,9 +407,10 @@ def verify_observer_receipt_signature_offline(bundle: dict[str, Any], observer_k
         return False, "signature_missing"
     if not observer_key:
         return False, "no_observer_signing_public_key_pinned"
+    # 18.12.2026: evidence_proof_levels haengt noch spaeter an als receipt_chain_entry, gleicher Grund.
     without_receipt = {
         key: value for key, value in bundle.items()
-        if key not in ("observer_receipt", "epistemic_gate", "receipt_chain_entry")
+        if key not in ("observer_receipt", "epistemic_gate", "receipt_chain_entry", "evidence_proof_levels")
     }
     payload = {
         "schema_version": "observer-signature@1.0", "entry_type": "bundle_attestation@1.0",
@@ -560,6 +562,13 @@ TAMPER_EVIDENT_CAPABILITY = "memory.audit.tamper_evident@1.0"
 RECOVERY_VERIFIED_CAPABILITY = "memory.recovery.verified@1.0"
 DEVTASK_EXECUTION_CAPABILITY = "devtask.execution@1.0"
 CORE_SELF_TEST_CAPABILITY = "alex.core.self_test@1.0"
+# 24.12.2026 (externer Kritiker/A-054-Parity, eigener Fund): Parity zu ASSISTANT_ACTION_CAPABILITY
+# in verify.ts -- verify.py kannte diese capability bisher an keiner Stelle.
+ASSISTANT_ACTION_CAPABILITY = "assistant.action.request@1.0"
+ASSISTANT_ACTION_REQUESTED_PREFIX = "assistant_action_requested:"
+# 24.12.2026 (A-097-Nachtrag, Parity zum Monorepo-Stand von _verifier.py/evidenceBundle.server.ts):
+# deklarierte Endzustaende ausser "verified", wenn ein Outcome-Event vorliegt.
+ASSISTANT_ACTION_OUTCOME_PREFIX = "assistant_action_outcome:"
 MEMORY_WRITE_EVENT_PREFIX = "memory_write:"
 MEMORY_STATE_READ_EVENT_PREFIX = "memory_state_read:"
 TENANT_ACCESS_PROBE_EVENT_PREFIX = "tenant_access_probe:"
@@ -685,6 +694,19 @@ def derive_outcome_from_trace(capability: str, events: list[str]) -> str:
 
     if capability == DEVTASK_EXECUTION_CAPABILITY:
         return _derive_devtask_base_outcome(events)
+
+    # 24.12.2026 (A-054/A-097-Nachtrag, Parity zum Monorepo-Stand von _verifier.py/
+    # evidenceBundle.server.ts -- in verify.py bisher fehlender Zweig, obwohl verify.ts
+    # deriveOutcomeFromTrace() diesen Fall bereits kennt).
+    if capability == ASSISTANT_ACTION_CAPABILITY:
+        outcome_event = next((raw for raw in events if raw.startswith(ASSISTANT_ACTION_OUTCOME_PREFIX)), None)
+        if outcome_event is not None:
+            declared = outcome_event[len(ASSISTANT_ACTION_OUTCOME_PREFIX):]
+            if declared in ("failed", "rejected_by_user", "expired_no_decision"):
+                return declared
+            return "inconclusive"
+        requested = any(raw.startswith(ASSISTANT_ACTION_REQUESTED_PREFIX) for raw in events)
+        return "verified" if requested else "inconclusive"
 
     return "inconclusive"
 
@@ -1155,7 +1177,8 @@ def verify(bundle: dict[str, Any], trusted_key: str | None = None, approval_key:
     # bisher komplett, identisch zu withoutReceiptChainEntry() in verify.ts. Ohne diesen Strip
     # lehnte dieser Verifier jedes sonst gueltige Bundle mit receipt_chain_entry ab
     # (invalid_signature, weil receipt_chain_entry in den gehashten Payload mit einfloss).
-    bundle = {key: value for key, value in bundle.items() if key != "receipt_chain_entry"}
+    # 18.12.2026: evidence_proof_levels haengt noch spaeter an, gleicher Grund.
+    bundle = {key: value for key, value in bundle.items() if key not in ("receipt_chain_entry", "evidence_proof_levels")}
     schema_version = bundle.get("schema_version")
     is_v2 = schema_version in DEVTASK_V2_SCHEMA_VERSIONS
 
@@ -1380,6 +1403,21 @@ def verify(bundle: dict[str, Any], trusted_key: str | None = None, approval_key:
         customer_approval = customer_evidence.get("approval") if isinstance(customer_evidence.get("approval"), dict) else {}
         if isinstance(controller_evidence, dict) and customer_approval.get("approval_reference") != controller_evidence.get("approval_reference"):
             return False, "customer_approval_reference_mismatch"
+    # 24.12.2026 (externer Kritiker/A-054-Parity, eigener Fund): identisch zu verifyBundleObject() in
+    # verify.ts -- strukturelle Konsistenzpruefung VOR dem Trace-Outcome-Abgleich unten, damit ein
+    # Bundle ohne assistant_action_evidence nie als "inconclusive" durchlaeuft, sondern explizit
+    # abgelehnt wird. verify.py kannte ASSISTANT_ACTION_CAPABILITY bisher an keiner Stelle -- ein
+    # gefaelschtes oder nicht freigabepflichtiges assistant.action.request@1.0-Bundle lief hier
+    # bisher wie jedes andere durch.
+    if bundle.get("capability") == ASSISTANT_ACTION_CAPABILITY:
+        assistant_action_evidence = bundle.get("assistant_action_evidence")
+        if not isinstance(assistant_action_evidence, dict):
+            return False, "missing_assistant_action_evidence"
+        expected_action_digest = _sha256_canonical(assistant_action_evidence.get("action_payload"))
+        if assistant_action_evidence.get("action_digest") != expected_action_digest:
+            return False, "assistant_action_digest_mismatch"
+        if bundle.get("approval_attestation_required") is not True:
+            return False, "missing_assistant_action_approval_required_flag"
     # 06.11.2026 (Issue #9): Parity zu verifyBundleObject() in verify.ts (Zeilen 2051-2081) -- ausserhalb
     # von DEVTASK_V2_SCHEMA_VERSIONS muss eine der 7 bekannten capabilities den Trace-Outcome-Abgleich
     # per deriveOutcomeFromTrace() durchlaufen; eine fremde capability wird nur abgelehnt, wenn
@@ -1391,7 +1429,7 @@ def verify(bundle: dict[str, Any], trusted_key: str | None = None, approval_key:
         known_capability = capability in (
             PROVENANCE_CAPABILITY, DELETE_ENFORCED_CAPABILITY, TENANT_ISOLATION_CAPABILITY,
             WRITE_INTEGRITY_CAPABILITY, TAMPER_EVIDENT_CAPABILITY, RECOVERY_VERIFIED_CAPABILITY,
-            DEVTASK_EXECUTION_CAPABILITY,
+            DEVTASK_EXECUTION_CAPABILITY, ASSISTANT_ACTION_CAPABILITY,
         )
         if not known_capability and trusted_key is not None:
             return False, f"unsupported_capability:{capability}"
@@ -1426,7 +1464,8 @@ def verify(bundle: dict[str, Any], trusted_key: str | None = None, approval_key:
 def verify_epistemic_gate_binding(bundle: dict[str, Any], trusted_key: str) -> tuple[bool, str | None]:
     # 06.11.2026 (externe Kritik, GitHub-Issue #10): receipt_chain_entry haengt NACH epistemic_gate
     # an und war nie Teil der gehashten Nutzlast -- identisch zu withoutReceiptChainEntry() in verify.ts.
-    bundle = {key: value for key, value in bundle.items() if key != "receipt_chain_entry"}
+    # 18.12.2026: evidence_proof_levels haengt noch spaeter an, gleicher Grund.
+    bundle = {key: value for key, value in bundle.items() if key not in ("receipt_chain_entry", "evidence_proof_levels")}
     attestation = bundle.get("epistemic_gate")
     if not attestation:
         return False, "epistemic_gate_not_attached"
